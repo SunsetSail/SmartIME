@@ -1,8 +1,8 @@
 # Smart IME for OpenIDEA
 
-类似 JetBrains Rider / IntelliJ IDEA 的 Smart Input Pro：**在注释里自动切到中文输入法，在代码里自动切回英文输入法**。
+**在注释里自动切到中文输入法，在代码里自动切回英文输入法**。
 
-这是一个 OpenIDEA 原生 WASM 插件（Rust + `openidea-plugin` SDK，插件 API 1.26）。插件附带一个轻量本机助手 `smart-ime-helper.exe`，用于真正切换 Windows 输入法状态；**即使系统只安装了微软拼音等中文输入法、没有单独的英文键盘布局，也能在中文/英文模式之间切换**。
+这是一个 OpenIDEA 原生 WASM 插件（Rust + `openidea-plugin` SDK，插件 API 1.26）。插件搭配一个轻量本机助手 `smart-ime-helper.exe`，用于真正切换 Windows 输入法状态；**即使系统只安装了微软拼音等中文输入法、没有单独的英文键盘布局，也能在中文/英文模式之间切换**。插件包 `.oiplugin` 与本机助手分别发布在 [GitHub Releases](https://github.com/SunsetSail/SmartIME/releases)。
 
 已验证的环境：Windows 11、OpenIDEA 0.1.63（插件 API 1.26）与 0.1.64（插件 API 1.27）、微软拼音（仅安装中文键盘布局）。光标位于行注释、文档注释或块注释时，WebView2 焦点窗口的实际 IME 状态切换为 `open=1, conv=1`（中文）；位于代码或字符串时切换为 `open=0, conv=0`（英文）。
 
@@ -29,11 +29,15 @@
 
 ## 安装
 
-以下命令中的 `.` 代表本仓库根目录，请在仓库根目录执行。
+发布页：<https://github.com/SunsetSail/SmartIME/releases>。发布后将提供：
+
+- `smartime.openidea-0.1.0.oiplugin`：OpenIDEA 插件包（WASM，不包含本机助手）。
+- `smart-ime-helper-0.1.0-win-x64.zip`：Windows 本机助手及安装脚本。
+- `SHA256SUMS.txt`：上面两个文件的 SHA-256 校验值。
 
 ### 1. 安装本机助手
 
-助手程序位于 [`helper/smart-ime-helper.exe`](helper/smart-ime-helper.exe)。OpenIDEA 在授予 `process:smart-ime-helper` 权限时会从 `PATH` 解析程序并固定其路径和哈希，因此**先把助手放到 PATH 目录**：
+下载并解压 `smart-ime-helper-0.1.0-win-x64.zip`。在解压后的目录（含 `helper\` 和 `scripts\`）中执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-helper.ps1
@@ -41,9 +45,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-helper.ps1
 
 脚本会优先选择已存在于 PATH 的用户目录（例如 `%USERPROFILE%\.local\bin`），否则使用 `%LOCALAPPDATA%\Microsoft\WindowsApps`。它不会修改系统级 PATH，也不会覆盖不同内容的旧助手（除非显式传 `-Force`）。
 
+如果不运行脚本，也可以在之后插件权限处点击 **选择可执行文件…**，手动选中解压出的 `helper\smart-ime-helper.exe`；请把它放在不会被清理的固定目录。
+
 ### 2. 安装插件
 
-**方式 A：链接开发目录**
+**方式 A：从 GitHub Release 安装**
+
+在 **设置 › 插件** 的齿轮菜单选择 **从磁盘安装插件…**，选中下载的 `smartime.openidea-0.1.0.oiplugin`。
+
+**方式 B：从源码安装 / 链接开发目录**
 
 ```powershell
 openidea-plugin link
@@ -51,11 +61,9 @@ openidea-plugin link
 
 打开 **设置 › 插件**，在「为开发而链接」分组中找到 **Smart IME**。如果尚未授权，点击 **查看权限…** → **允许**。
 
-**方式 B：从磁盘安装**
+也可以先在仓库根目录执行 `openidea-plugin pack . --out smart-ime-0.1.0.oiplugin` 打包，再通过 **从磁盘安装插件…** 选择生成的 `.oiplugin`。
 
-在 **设置 › 插件** 的齿轮菜单选择 **从磁盘安装插件…**，选择本插件文件夹（或先 `openidea-plugin pack . --out smart-ime-0.1.0.oiplugin` 生成插件包再安装）。
-
-> 打包后的插件可以包含助手文件，但 OpenIDEA 的 `process:` 权限仍按 PATH 解析；所以无论哪种安装方式，都请先执行第 1 步，或在插件权限处用「选择可执行文件…」手动选中 `helper\smart-ime-helper.exe`。
+> OpenIDEA 的 `process:` 权限按 PATH 解析助手，或使用你在权限项中手动选择的程序；`.oiplugin` 本身不会携带 `smart-ime-helper.exe`，所以请先完成第 1 步，或在权限处用「选择可执行文件…」手动选中助手。
 
 ### 3. 授权并确认助手路径
 
@@ -67,7 +75,7 @@ openidea-plugin link
 | `events.input` | 读取系统输入法状态与 Vim 模式，用于“查看当前状态”命令和 Vim 联动 |
 | `editor.read` | 读取当前文档和光标位置，判断注释/代码/字符串 |
 | `storage` | 记住自动切换是否已暂停 |
-| `process:smart-ime-helper` | 运行随插件附带的 Windows 输入法助手；这是高风险权限，允许后可在权限项下方看到助手被固定的绝对路径 |
+| `process:smart-ime-helper` | 运行从发布页下载的 Windows 输入法助手；这是高风险权限，允许后可在权限项下方看到助手被固定的绝对路径 |
 
 如果助手权限下没有显示路径，点击 **选择可执行文件…**，选中 `helper\smart-ime-helper.exe`（或 PATH 目录中的 `smart-ime-helper.exe`）。
 
@@ -160,7 +168,7 @@ openidea-plugin link
 ## 权限与隐私
 
 - 插件完全在本地运行：**不联网、不读取项目之外的文件、不记录按键内容、不自动修改 Windows 设置**。
-- 助手源码随插件一起提供；它只接收 `SWITCH EN|ZH|TOGGLE`、`STATUS`、`FOCUS`、`DIAG` 等命令，不包含网络或文件写入逻辑；`FOCUS` 只返回 `COMMIT` / `EDITOR` / `OTHER` 分类，不记录或输出所读取的控件名称。
+- 助手源码随本仓库公开；它只接收 `SWITCH EN|ZH|TOGGLE`、`STATUS`、`FOCUS`、`DIAG` 等命令，不包含网络或文件写入逻辑；`FOCUS` 只返回 `COMMIT` / `EDITOR` / `OTHER` 分类，不记录或输出所读取的控件名称。
 - 助手仅在 OpenIDEA 为前台应用时工作；切到其他应用后不会影响其输入法。
 - 如果 OpenIDEA 以管理员身份运行，助手由它启动时继承相同权限。
 
@@ -232,14 +240,14 @@ helper/smart-ime-helper.exe 构建好的助手
 scripts/build.ps1           测试 + 构建插件与助手
 scripts/install-helper.ps1  把助手安装到 PATH 目录
 dist/plugin.wasm            构建产物
-LICENSE                     MITNC-1.0 许可证全文
+LICENSE                     MIT 许可证全文
 ```
 
 ## 常见问题
 
 **插件提示无法切换输入法，或“查看当前状态”显示 `process:smart-ime-helper is not granted` / `no program was confirmed`**
 
-先运行 `scripts\install-helper.ps1`，然后在 **设置 › 插件 › Smart IME** 中确认 `process:smart-ime-helper` 已勾选且下面显示了助手路径；没有路径时点「选择可执行文件…」选中助手。如果提示哈希变化，点「重置可执行文件」。
+先从发布页下载并安装本机助手（解压后运行 `scripts\install-helper.ps1`，或在权限处直接选择 `helper\smart-ime-helper.exe`），然后在 **设置 › 插件 › Smart IME** 中确认 `process:smart-ime-helper` 已勾选且下面显示了助手路径。如果提示哈希变化，点「重置可执行文件」。
 
 **提示 `project is not trusted for process execution`**
 
@@ -279,6 +287,4 @@ LICENSE                     MITNC-1.0 许可证全文
 
 ## License
 
-本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**，SPDX 标识为 `LicenseRef-MITNC-1.0`。
-
-许可证全文见 [LICENSE](LICENSE)，上游文本位于 <https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE>。
+本项目采用 [MIT License](LICENSE)。

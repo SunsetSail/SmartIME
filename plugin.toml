@@ -1,10 +1,10 @@
 id = "smartime.openidea"
 name = "Smart IME"
 version = "0.1.0"
-description = "Automatically switches the Windows input method to Chinese inside comments and to English in code. Uses a small bundled native helper that also works when Microsoft Pinyin is the only installed keyboard layout."
+description = "Automatically switches the Windows input method to Chinese inside comments and to English in code. Uses a small native helper (downloaded separately from GitHub Releases) that also works when Microsoft Pinyin is the only installed keyboard layout."
 authors = ["Smart IME contributors"]
-license = "LicenseRef-MITNC-1.0"
-change-notes = "0.1.0 — first release: Chinese in comments, English in code, string and Vim options, status bar and pause toggle, with a native Windows helper that works with Chinese-only keyboard layouts."
+license = "MIT"
+change-notes = "0.1.0 — first release: Chinese in comments, English in code, string and Vim options, status bar and pause toggle, with a separately downloaded native Windows helper that works with Chinese-only keyboard layouts."
 categories = ["tools"]
 icon = "icon.svg"
 icon-dark = "icon-dark.svg"
@@ -27,7 +27,7 @@ required = ["events", "events.input", "editor.read", "storage", "process:smart-i
 events = "Needed to follow the caret, the focused editor and settings changes so the input method follows the current editing context."
 "events.input" = "Needed to read the operating system input-method state and Vim mode changes."
 "editor.read" = "Needed to read the focused document and caret position to tell comments apart from code."
-"process:smart-ime-helper" = "Needed to run the bundled Windows input-method helper that changes Microsoft Pinyin and other Chinese IMEs between Chinese and English mode while OpenIDEA is the foreground application."
+"process:smart-ime-helper" = "Needed to run the Windows input-method helper, which changes Microsoft Pinyin and other Chinese IMEs between Chinese and English mode while OpenIDEA is the foreground application. Download the helper (Windows x64 latest release asset): https://github.com/SunsetSail/SmartIME/releases"
 storage = "Needed to remember whether automatic switching is paused."
 
 [[contributes.commands]]

@@ -1,8 +1,8 @@
 //! Smart IME for OpenIDEA.
 //!
 //! Chinese in comments, English in code. The plugin reacts to caret/focus
-//! changes, classifies the caret position with `context`, and runs the bundled
-//! `smart-ime-helper` to switch the real Windows input method. The helper also
+//! changes, classifies the caret position with `context`, and runs the
+//! separately downloaded `smart-ime-helper` to switch the real Windows input method. The helper also
 //! handles Microsoft Pinyin's internal Chinese/English mode when no separate
 //! English keyboard layout is installed, which OpenIDEA's built-in action does
 //! not manage on such systems. No network access is involved.
@@ -274,10 +274,10 @@ impl SmartIme {
         } else {
             tr(
                 &format!(
-                    "无法切换输入法：{message}\n请确认已安装并授权随插件附带的 smart-ime-helper.exe（设置 › 插件 › Smart IME），且系统已安装中文输入法。",
+                    "无法切换输入法：{message}\n请确认已从 GitHub Release 下载并安装 smart-ime-helper.exe，并在设置 › 插件 › Smart IME 中授权，且系统已安装中文输入法。",
                 ),
                 &format!(
-                    "Could not switch the input method: {message}\nMake sure the bundled smart-ime-helper.exe is installed and approved (Settings › Plugins › Smart IME) and that a Chinese input method is installed."
+                    "Could not switch the input method: {message}\nMake sure smart-ime-helper.exe was downloaded from the GitHub Release and approved (Settings › Plugins › Smart IME), and that a Chinese input method is installed."
                 ),
             )
         };
