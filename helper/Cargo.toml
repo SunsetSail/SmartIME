@@ -1,0 +1,18 @@
+[package]
+name = "smart-ime-helper"
+version = "0.1.0"
+edition = "2021"
+description = "Windows input-method helper for the OpenIDEA Smart IME plugin"
+license-file = "../LICENSE"
+publish = false
+
+[[bin]]
+name = "smart-ime-helper"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,39 @@
+{
+  "properties": {
+    "enabled": {
+      "type": "boolean",
+      "title": "Enable Automatic Switching",
+      "description": "Switch the Windows input method to Chinese inside comments and to English in code whenever the editing context changes.",
+      "group": "Automatic Switching",
+      "default": true
+    },
+    "stringLanguage": {
+      "type": "string",
+      "title": "Inside Strings, Switch To",
+      "description": "Code and strings use English by default. Choose Chinese if you also write prose in string literals or Python docstrings.",
+      "group": "Automatic Switching",
+      "enum": ["english", "chinese"],
+      "presentation": "segmented",
+      "default": "english",
+      "enumOptions": [
+        {
+          "value": "english",
+          "label": "English",
+          "description": "Treat string literals as code (recommended)."
+        },
+        {
+          "value": "chinese",
+          "label": "Chinese",
+          "description": "Use Chinese inside string literals too."
+        }
+      ]
+    },
+    "respectVimMode": {
+      "type": "boolean",
+      "title": "Keep English in Vim Normal Mode",
+      "description": "Force English in Vim Normal, Visual and Command modes; Insert and Replace modes follow the code or comment context.",
+      "group": "Vim",
+      "default": true
+    }
+  }
+}

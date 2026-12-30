@@ -1,0 +1,1121 @@
+//! Smart IME for OpenIDEA.
+//!
+//! Chinese in comments, English in code. The plugin reacts to caret/focus
+//! changes, classifies the caret position with `context`, and runs the bundled
+//! `smart-ime-helper` to switch the real Windows input method. The helper also
+//! handles Microsoft Pinyin's internal Chinese/English mode when no separate
+//! English keyboard layout is installed, which OpenIDEA's built-in action does
+//! not manage on such systems. No network access is involved.
+
+mod context;
+
+use context::Kind;
+use openidea_plugin::{
+    Context, Error, Event, EventKind, InputMethodChangedEvent, InputMethodSnapshot, Invocation,
+    LogLevel, NotificationLevel, Plugin, Position, StatusItem, host, register_plugin,
+};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Desired {
+    English,
+    Chinese,
+}
+
+impl Desired {
+    fn helper_mode(self) -> &'static str {
+        match self {
+            Self::English => "EN",
+            Self::Chinese => "ZH",
+        }
+    }
+
+    fn chinese_label(self) -> &'static str {
+        match self {
+            Self::English => "英文",
+            Self::Chinese => "中文",
+        }
+    }
+
+    fn english_label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Chinese => "Chinese",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Config {
+    enabled: bool,
+    string_chinese: bool,
+    respect_vim: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            string_chinese: false,
+            respect_vim: true,
+        }
+    }
+}
+
+impl Config {
+    fn load() -> Self {
+        let mut cfg = Self::default();
+        if let Some(value) = host::setting_bool("enabled") {
+            cfg.enabled = value;
+        }
+        if let Some(value) = host::setting_string("stringLanguage") {
+            cfg.string_chinese = value.eq_ignore_ascii_case("chinese");
+        }
+        if let Some(value) = host::setting_bool("respectVimMode") {
+            cfg.respect_vim = value;
+        }
+        cfg
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VimModeEvent {
+    #[serde(default)]
+    mode: String,
+}
+
+fn vim_is_insert(mode: &str) -> bool {
+    let mode = mode.trim().to_ascii_lowercase();
+    mode.contains("insert")
+        || mode.contains("replace")
+        || matches!(mode.as_str(), "i" | "r" | "gi" | "gr")
+}
+
+fn desired_from_snapshot(snapshot: &InputMethodSnapshot) -> Option<Desired> {
+    let language = snapshot.language.as_deref()?.trim().to_ascii_lowercase();
+    if language.starts_with("zh") {
+        // A Chinese keyboard layout can be in English mode (Microsoft Pinyin
+        // closed or alphanumeric). The flag, not the layout language, says
+        // which mode is active.
+        if snapshot.ime_open == Some(false) {
+            Some(Desired::English)
+        } else {
+            Some(Desired::Chinese)
+        }
+    } else if language.starts_with("en") || snapshot.ime_open == Some(false) {
+        Some(Desired::English)
+    } else {
+        None
+    }
+}
+
+fn is_chinese_ui() -> bool {
+    host::locale().to_ascii_lowercase().starts_with("zh")
+}
+
+fn tr(chinese: &str, english: &str) -> String {
+    if is_chinese_ui() {
+        chinese.to_owned()
+    } else {
+        english.to_owned()
+    }
+}
+
+#[derive(Default)]
+pub struct SmartIme {
+    cfg: Config,
+    paused: bool,
+    /// Last known real input method state (from events or a fresh snapshot).
+    actual: Option<Desired>,
+    /// Opaque layout/source identifier for tooltips and status output.
+    input_id: Option<String>,
+    /// The last desired language we acted on or deliberately left alone.
+    last_context: Option<Desired>,
+    /// Caret classification in the focused document, if it is a supported language.
+    scene: Option<Kind>,
+    /// True while the built-in Vim is in a non-insert mode.
+    vim_non_insert: bool,
+    /// Most recent switch failure. Repeated identical failures notify once.
+    last_failure: Option<String>,
+    /// True when the helper declined because OpenIDEA is not the foreground app.
+    last_skipped: bool,
+}
+
+impl SmartIme {
+    fn effective_enabled(&self) -> bool {
+        self.cfg.enabled && !self.paused
+    }
+
+    fn reload_settings(&mut self) {
+        self.cfg = Config::load();
+        self.last_context = None;
+        self.last_failure = None;
+        self.last_skipped = false;
+    }
+
+    fn desired_for_current(&self) -> Option<Desired> {
+        if self.cfg.respect_vim && self.vim_non_insert {
+            return Some(Desired::English);
+        }
+        let scene = self.scene?;
+        if scene.is_comment() || (scene == Kind::String && self.cfg.string_chinese) {
+            Some(Desired::Chinese)
+        } else {
+            Some(Desired::English)
+        }
+    }
+
+    fn refresh_input_snapshot(&mut self) {
+        match host::current_input_method() {
+            Ok(Some(snapshot)) => {
+                let desired = desired_from_snapshot(&snapshot);
+                if !snapshot.source_id.is_empty() {
+                    self.input_id = Some(snapshot.source_id);
+                }
+                if let Some(desired) = desired {
+                    self.actual = Some(desired);
+                }
+            }
+            Ok(None) | Err(_) => {
+                // No foreground reader, no window, or unsupported platform.
+                // Keep whatever the input-method-changed events last told us.
+            }
+        }
+    }
+
+    fn execute_switch(&mut self, desired: Desired) {
+        let args = vec!["SWITCH".to_owned(), desired.helper_mode().to_owned()];
+        let outcome = host::run_process("smart-ime-helper", &args, None);
+        self.last_skipped = false;
+        match outcome {
+            Ok(output) => {
+                let line = output
+                    .stdout
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or_default();
+                if output.status == Some(0) && line.starts_with("OK ") {
+                    // OK is returned only after the helper has read the new
+                    // state back from the focused window, so this is an
+                    // observation, not an optimistic guess.
+                    self.actual = Some(desired);
+                    self.last_failure = None;
+                    host::log(
+                        LogLevel::Debug,
+                        &format!(
+                            "Smart IME helper switched to {} ({line})",
+                            desired.english_label()
+                        ),
+                    );
+                } else if line.starts_with("SKIP ") {
+                    // OpenIDEA was not the foreground app. Never touch another
+                    // app's input method; an editor-focus event retries later.
+                    self.last_skipped = true;
+                    host::log(
+                        LogLevel::Debug,
+                        &format!("Smart IME helper skipped: {line}"),
+                    );
+                } else {
+                    let detail = if !output.stderr.trim().is_empty() {
+                        output.stderr.trim().to_owned()
+                    } else if !line.is_empty() {
+                        line.to_owned()
+                    } else {
+                        format!("helper exited with status {:?}", output.status)
+                    };
+                    self.report_failure(format!("smart-ime-helper: {detail}"));
+                }
+            }
+            Err(Error::Cancelled) => {
+                // The IDE cancelled the call because the plugin is reloading or
+                // the project is closing; this is not a switching failure.
+                host::log(
+                    LogLevel::Debug,
+                    "Smart IME helper call was cancelled while the plugin reloaded",
+                );
+            }
+            Err(error) => self.report_failure(format!("smart-ime-helper: {error}")),
+        }
+    }
+
+    fn report_failure(&mut self, message: String) {
+        // Repeated caret movements in one broken context must not spam balloons.
+        if self.last_failure.as_deref() == Some(message.as_str()) {
+            return;
+        }
+        self.last_failure = Some(message.clone());
+        host::log(
+            LogLevel::Warn,
+            &format!("Smart IME could not switch: {message}"),
+        );
+        let body = if message.contains("not trusted") {
+            tr(
+                &format!(
+                    "无法切换输入法：{message}\n本机助手需要在一个受信任的项目窗口中运行。单独打开文件（LightEdit）或受限模式窗口不会切换输入法；请将所在文件夹作为受信任项目打开。",
+                ),
+                &format!(
+                    "Could not switch the input method: {message}\nThe native helper can only run in a trusted project window. Single files (LightEdit) and Restricted Mode windows are not switched; open the containing folder as a trusted project."
+                ),
+            )
+        } else {
+            tr(
+                &format!(
+                    "无法切换输入法：{message}\n请确认已安装并授权随插件附带的 smart-ime-helper.exe（设置 › 插件 › Smart IME），且系统已安装中文输入法。",
+                ),
+                &format!(
+                    "Could not switch the input method: {message}\nMake sure the bundled smart-ime-helper.exe is installed and approved (Settings › Plugins › Smart IME) and that a Chinese input method is installed."
+                ),
+            )
+        };
+        host::notify(NotificationLevel::Warning, "Smart IME", &body);
+    }
+
+    fn evaluate(&mut self, ctx: &Invocation, force: bool) {
+        if !self.effective_enabled() {
+            self.refresh_status();
+            return;
+        }
+        let Some(editor) = ctx.editor() else {
+            self.scene = None;
+            self.last_context = None;
+            self.refresh_status();
+            return;
+        };
+        let document = match editor.document() {
+            Ok(document) => document,
+            Err(error) => {
+                host::log(
+                    LogLevel::Debug,
+                    &format!("Smart IME could not read the document: {error}"),
+                );
+                self.scene = None;
+                self.last_context = None;
+                self.refresh_status();
+                return;
+            }
+        };
+        let caret = editor
+            .selections()
+            .ok()
+            .and_then(|selections| selections.last().copied())
+            .map(|range| range.end)
+            .unwrap_or(Position::default());
+        self.scene = context::classify(&editor.language(), &editor.path(), &document.text, caret);
+        let Some(desired) = self.desired_for_current() else {
+            self.last_context = None;
+            self.refresh_status();
+            return;
+        };
+        let should_switch = force || self.last_context != Some(desired);
+        // Remember the decision even when the switch fails: otherwise every
+        // caret movement inside the same comment would retry a broken action.
+        self.last_context = Some(desired);
+        if should_switch {
+            self.execute_switch(desired);
+        }
+        self.refresh_status();
+    }
+
+    fn scene_label(&self) -> String {
+        if self.cfg.respect_vim && self.vim_non_insert {
+            return tr("Vim 普通模式", "Vim normal mode");
+        }
+        match self.scene {
+            Some(Kind::LineComment | Kind::BlockComment) => tr("注释", "comment"),
+            Some(Kind::Code) => tr("代码", "code"),
+            Some(Kind::String) => tr("字符串", "string"),
+            None => tr("不自动切换", "not switched"),
+        }
+    }
+
+    fn auto_label(&self) -> String {
+        if !self.cfg.enabled {
+            tr("已在设置中关闭", "off in Settings")
+        } else if self.paused {
+            tr("已暂停", "paused")
+        } else {
+            tr("已开启", "on")
+        }
+    }
+
+    fn status_text(&self) -> String {
+        if !self.cfg.enabled {
+            return tr("关闭", "Off");
+        }
+        if self.paused {
+            return tr("暂停", "Paused");
+        }
+        if self.last_failure.is_some() {
+            return tr("不可用", "N/A");
+        }
+        match self.actual {
+            Some(Desired::Chinese) => "中".to_owned(),
+            Some(Desired::English) => "EN".to_owned(),
+            None => "IME".to_owned(),
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        let mut tip = if is_chinese_ui() {
+            format!(
+                "Smart IME · 自动切换：{} · 场景：{}",
+                self.auto_label(),
+                self.scene_label()
+            )
+        } else {
+            format!(
+                "Smart IME · Auto switch: {} · Context: {}",
+                self.auto_label(),
+                self.scene_label()
+            )
+        };
+        if self.effective_enabled()
+            && let Some(desired) = self.desired_for_current()
+        {
+            tip.push_str(&tr(
+                &format!(" · 目标：{}", desired.chinese_label()),
+                &format!(" · Target: {}", desired.english_label()),
+            ));
+        }
+        let actual = match self.actual {
+            Some(Desired::Chinese) => tr("中文", "Chinese"),
+            Some(Desired::English) => tr("英文", "English"),
+            None => tr("未知", "unknown"),
+        };
+        tip.push_str(&tr(
+            &format!(" · 输入法：{actual}"),
+            &format!(" · Input method: {actual}"),
+        ));
+        tip.push_str(&tr(
+            " · 点击状态栏可暂停或恢复",
+            " · Click the status bar to pause or resume",
+        ));
+        tip
+    }
+
+    fn refresh_status(&self) {
+        host::set_status_item(
+            "state",
+            &StatusItem {
+                text: self.status_text(),
+                tooltip: Some(self.tooltip()),
+                command: Some("toggle".to_owned()),
+            },
+        );
+    }
+
+    fn summary(&self) -> String {
+        let zh = is_chinese_ui();
+        let target = if self.effective_enabled() {
+            self.desired_for_current()
+                .map(|desired| {
+                    if zh {
+                        desired.chinese_label()
+                    } else {
+                        desired.english_label()
+                    }
+                })
+                .unwrap_or(if zh { "无需切换" } else { "none" })
+        } else {
+            "—"
+        };
+        let actual = match self.actual {
+            Some(Desired::Chinese) => {
+                if zh {
+                    "中文"
+                } else {
+                    "Chinese"
+                }
+            }
+            Some(Desired::English) => {
+                if zh {
+                    "英文"
+                } else {
+                    "English"
+                }
+            }
+            None => {
+                if zh {
+                    "未知"
+                } else {
+                    "unknown"
+                }
+            }
+        };
+        if zh {
+            let mut text = format!(
+                "自动切换：{}\n当前场景：{}\n目标输入法：{}\n系统输入法：{}",
+                self.auto_label(),
+                self.scene_label(),
+                target,
+                actual
+            );
+            if let Some(id) = &self.input_id {
+                text.push_str(&format!("\n布局标识：{id}"));
+            }
+            if let Some(error) = &self.last_failure {
+                text.push_str(&format!("\n最近一次错误：{error}"));
+            }
+            text
+        } else {
+            let mut text = format!(
+                "Auto switch: {}\nContext: {}\nTarget input method: {}\nSystem input method: {}",
+                self.auto_label(),
+                self.scene_label(),
+                target,
+                actual
+            );
+            if let Some(id) = &self.input_id {
+                text.push_str(&format!("\nLayout id: {id}"));
+            }
+            if let Some(error) = &self.last_failure {
+                text.push_str(&format!("\nLast error: {error}"));
+            }
+            text
+        }
+    }
+
+    fn toggle(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        if !self.cfg.enabled {
+            host::notify(
+                NotificationLevel::Info,
+                "Smart IME",
+                &tr(
+                    "自动切换已在设置中关闭。请打开 Smart IME 设置启用它。",
+                    "Automatic switching is turned off in Settings. Enable it in the Smart IME settings first.",
+                ),
+            );
+            return Ok(());
+        }
+        self.paused = !self.paused;
+        host::storage::set("paused", if self.paused { "true" } else { "false" })?;
+        self.last_context = None;
+        self.last_failure = None;
+        self.last_skipped = false;
+        if self.paused {
+            self.refresh_status();
+        } else {
+            self.evaluate(ctx, true);
+        }
+        host::notify(
+            NotificationLevel::Info,
+            "Smart IME",
+            &if self.paused {
+                tr(
+                    "已暂停自动切换。再次点击状态栏或运行命令可恢复。",
+                    "Automatic switching paused. Click the status bar again or run the command to resume.",
+                )
+            } else {
+                tr("已开启自动切换。", "Automatic switching resumed.")
+            },
+        );
+        Ok(())
+    }
+
+    fn apply_now(&mut self, ctx: &Invocation) {
+        if !self.effective_enabled() {
+            host::notify(
+                NotificationLevel::Info,
+                "Smart IME",
+                &tr(
+                    "自动切换当前未开启（已暂停或在设置中关闭）。",
+                    "Automatic switching is currently off (paused or disabled in Settings).",
+                ),
+            );
+            return;
+        }
+        self.refresh_input_snapshot();
+        self.last_context = None;
+        self.last_failure = None;
+        self.last_skipped = false;
+        self.evaluate(ctx, true);
+        if self.last_failure.is_some() {
+            // execute_switch already showed a warning for this failure.
+        } else if self.last_skipped {
+            host::notify(
+                NotificationLevel::Info,
+                "Smart IME",
+                &tr(
+                    "OpenIDEA 不在前台，未切换输入法。请切回 OpenIDEA 后再试。",
+                    "OpenIDEA is not in the foreground, so the input method was not changed. Switch back to OpenIDEA and try again.",
+                ),
+            );
+        } else if let Some(desired) = self.last_context {
+            let language = if is_chinese_ui() {
+                desired.chinese_label()
+            } else {
+                desired.english_label()
+            };
+            host::notify(
+                NotificationLevel::Info,
+                "Smart IME",
+                &tr(
+                    &format!("已按当前位置切换为{language}。"),
+                    &format!("Switched to {language} for the current position."),
+                ),
+            );
+        } else if ctx.editor().is_none() {
+            host::notify(
+                NotificationLevel::Info,
+                "Smart IME",
+                &tr("没有活动的文本编辑器。", "There is no active text editor."),
+            );
+        } else {
+            host::notify(
+                NotificationLevel::Info,
+                "Smart IME",
+                &tr(
+                    "当前位置所在的文件类型不参与自动切换。",
+                    "The file type at the caret is not handled by automatic switching.",
+                ),
+            );
+        }
+    }
+}
+
+impl Plugin for SmartIme {
+    fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        self.reload_settings();
+        self.paused = matches!(host::storage::get("paused"), Ok(Some(value)) if value == "true");
+        self.vim_non_insert = false;
+        host::subscribe(EventKind::CaretMoved)?;
+        host::subscribe(EventKind::EditorFocused)?;
+        host::subscribe(EventKind::InputModeChanged)?;
+        host::subscribe(EventKind::InputMethodChanged)?;
+        host::subscribe(EventKind::SettingsChanged)?;
+        self.refresh_status();
+        host::log(
+            LogLevel::Info,
+            &format!(
+                "Smart IME {} activated on plugin API {}",
+                ctx.plugin_version, ctx.api_version
+            ),
+        );
+        Ok(())
+    }
+
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        _arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        match id {
+            "toggle" => {
+                self.toggle(ctx)?;
+                Ok(None)
+            }
+            "apply-now" => {
+                self.apply_now(ctx);
+                Ok(None)
+            }
+            "status" => Ok(Some(self.summary())),
+            "open-settings" => {
+                host::open_settings(None)?;
+                Ok(None)
+            }
+            other => Err(Error::NotFound(format!("command {other}"))),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        let mut need_evaluate = false;
+        let mut force = false;
+        for event in events {
+            match event {
+                Event::EditorFocused(_) => {
+                    // A fresh editor must be evaluated even if the previous
+                    // editor had the same desired language.
+                    self.refresh_input_snapshot();
+                    self.last_context = None;
+                    need_evaluate = true;
+                    force = true;
+                }
+                Event::Other { kind, data } => match kind.as_str() {
+                    "caret-moved" => {
+                        need_evaluate = true;
+                    }
+                    "settings-changed" => {
+                        self.reload_settings();
+                        need_evaluate = true;
+                        force = true;
+                    }
+                    "input-method-changed" => {
+                        if let Ok(change) = serde_json::from_str::<InputMethodChangedEvent>(data) {
+                            // Do not re-evaluate here: a manual switch inside a
+                            // comment must be respected until the context or
+                            // focus actually changes.
+                            self.actual = Some(if change.language.eq_ignore_ascii_case("CN") {
+                                Desired::Chinese
+                            } else {
+                                Desired::English
+                            });
+                            if !change.hkl.is_empty() {
+                                self.input_id = Some(change.hkl);
+                            }
+                        }
+                    }
+                    "input-mode-changed" => {
+                        if let Ok(change) = serde_json::from_str::<VimModeEvent>(data)
+                            && !change.mode.trim().is_empty()
+                        {
+                            self.vim_non_insert = !vim_is_insert(&change.mode);
+                            need_evaluate = true;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if need_evaluate {
+            self.evaluate(ctx, force);
+        } else {
+            self.refresh_status();
+        }
+    }
+}
+
+register_plugin!(SmartIme);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::{ProcessOutput, mock::MockHost};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const CAPS: &[&str] = &[
+        "events",
+        "events.input",
+        "editor.read",
+        "storage",
+        "process:smart-ime-helper",
+    ];
+
+    fn setup() -> (MockHost, Rc<RefCell<Vec<String>>>) {
+        let host = MockHost::install().with_capabilities(CAPS);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&calls);
+        host.on_process("smart-ime-helper", move |args, _stdin| {
+            log.borrow_mut().push(args.join(" "));
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("OK {}\n", args.get(1).map(String::as_str).unwrap_or("")),
+                stderr: String::new(),
+            })
+        });
+        (host, calls)
+    }
+
+    fn activate(plugin: &mut SmartIme, host: &MockHost) {
+        plugin.activate(&host.context("smartime.openidea")).unwrap();
+    }
+
+    fn caret_event() -> Event {
+        Event::Other {
+            kind: "caret-moved".into(),
+            data: r#"{"path":"a.cs","line":0,"col":0,"settled":true}"#.into(),
+        }
+    }
+
+    fn input_method_event(language: &str) -> Event {
+        Event::Other {
+            kind: "input-method-changed".into(),
+            data: format!(
+                r#"{{"language":"{language}","hkl":"08040804","imeOpen":{}}}"#,
+                language == "CN"
+            ),
+        }
+    }
+
+    fn vim_event(mode: &str) -> Event {
+        Event::Other {
+            kind: "input-mode-changed".into(),
+            data: format!(r#"{{"path":"a.cs","mode":"{mode}","sub":null}}"#),
+        }
+    }
+
+    #[test]
+    fn activation_subscribes_to_the_events_it_needs() {
+        let (host, _calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        let subscriptions = host.subscriptions();
+        for kind in [
+            EventKind::CaretMoved,
+            EventKind::EditorFocused,
+            EventKind::InputModeChanged,
+            EventKind::InputMethodChanged,
+            EventKind::SettingsChanged,
+        ] {
+            assert!(subscriptions.contains(&kind), "{kind:?}");
+        }
+        assert_eq!(host.status_items()["state"].text, "IME");
+        assert!(
+            host.logs()
+                .iter()
+                .any(|(_, message)| message.contains("activated"))
+        );
+    }
+
+    #[test]
+    fn comment_switches_to_chinese_and_code_to_english() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+
+        host.open_editor(
+            "/project/A.cs",
+            "csharp",
+            "class A {\n    // 注释\n    int x = 1;\n}\n",
+            &[(1, 8, 1, 8)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH"]);
+        assert_eq!(host.status_items()["state"].text, "中");
+
+        host.open_editor(
+            "/project/A.cs",
+            "csharp",
+            "class A {\n    // 注释\n    int x = 1;\n}\n",
+            &[(2, 8, 2, 8)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH", "SWITCH EN"]);
+        assert_eq!(host.status_items()["state"].text, "EN");
+    }
+
+    #[test]
+    fn moving_within_the_same_context_does_not_call_the_action_again() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor(
+            "/project/A.cs",
+            "csharp",
+            "// 一二三四五六\n// 七八九十\n",
+            &[(0, 4, 0, 4)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        host.open_editor(
+            "/project/A.cs",
+            "csharp",
+            "// 一二三四五六\n// 七八九十\n",
+            &[(0, 7, 0, 7)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        host.open_editor(
+            "/project/A.cs",
+            "csharp",
+            "// 一二三四五六\n// 七八九十\n",
+            &[(1, 5, 1, 5)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH"]);
+    }
+
+    #[test]
+    fn manual_input_switch_inside_the_same_context_is_respected_until_context_changes() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(calls.borrow().len(), 1);
+
+        plugin.handle_events(&[input_method_event("EN")], &host.invocation());
+        assert_eq!(host.status_items()["state"].text, "EN");
+        // Same comment context: do not fight the user's manual switch.
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(calls.borrow().len(), 1);
+
+        // Leaving the comment and coming back triggers the automatic switch again.
+        host.open_editor(
+            "/project/A.cs",
+            "csharp",
+            "// 注释\nint x = 1;",
+            &[(1, 3, 1, 3)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        host.open_editor(
+            "/project/A.cs",
+            "csharp",
+            "// 注释\nint x = 1;",
+            &[(0, 3, 0, 3)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH", "SWITCH EN", "SWITCH ZH"]);
+    }
+
+    #[test]
+    fn string_language_setting_changes_only_string_contexts() {
+        let (host, calls) = setup();
+        host.set_setting("stringLanguage", "\"chinese\"");
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor(
+            "/project/a.py",
+            "python",
+            "x = \"hello\"\n# 注释\n",
+            &[(0, 8, 0, 8)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH"]);
+        host.open_editor(
+            "/project/a.py",
+            "python",
+            "x = \"hello\"\n# 注释\n",
+            &[(1, 2, 1, 2)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        // Comment is also Chinese, so the desired language did not change.
+        assert_eq!(calls.borrow().len(), 1);
+        host.open_editor(
+            "/project/a.py",
+            "python",
+            "x = \"hello\"\n# 注释\n",
+            &[(0, 0, 0, 0)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH", "SWITCH EN"]);
+    }
+
+    #[test]
+    fn default_strings_are_english() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor(
+            "/project/a.ts",
+            "typescript",
+            "const s = \"// not a comment\";\n",
+            &[(0, 14, 0, 14)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH EN"]);
+        assert_eq!(plugin.scene, Some(Kind::String));
+    }
+
+    #[test]
+    fn editor_focus_refreshes_the_os_snapshot_and_forces_an_evaluation() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.set_input_method(Some(openidea_plugin::InputMethodSnapshot {
+            source_id: "00000804".into(),
+            language: Some("zh-CN".into()),
+            ime_open: Some(true),
+        }));
+        host.open_editor("/project/A.cs", "csharp", "int x = 1;", &[(0, 3, 0, 3)]);
+        plugin.handle_events(
+            &[Event::EditorFocused(Some("/project/A.cs".into()))],
+            &host.invocation(),
+        );
+        assert_eq!(*calls.borrow(), ["SWITCH EN"]);
+        assert_eq!(host.status_items()["state"].text, "EN");
+        assert_eq!(plugin.input_id.as_deref(), Some("00000804"));
+    }
+
+    #[test]
+    fn a_chinese_layout_with_a_closed_ime_snapshot_is_english_mode() {
+        let snapshot = |ime_open| InputMethodSnapshot {
+            source_id: "08040804".into(),
+            language: Some("zh-CN".into()),
+            ime_open,
+        };
+        // Microsoft Pinyin only: the layout stays Chinese while its internal
+        // mode alternates between Chinese and English.
+        assert_eq!(
+            desired_from_snapshot(&snapshot(Some(true))),
+            Some(Desired::Chinese)
+        );
+        assert_eq!(
+            desired_from_snapshot(&snapshot(Some(false))),
+            Some(Desired::English)
+        );
+        let english_layout = InputMethodSnapshot {
+            source_id: "04090409".into(),
+            language: Some("en-US".into()),
+            ime_open: Some(false),
+        };
+        assert_eq!(
+            desired_from_snapshot(&english_layout),
+            Some(Desired::English)
+        );
+    }
+
+    #[test]
+    fn vim_normal_mode_forces_english_and_insert_mode_returns_to_the_context() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        plugin.handle_events(&[vim_event("normal")], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH", "SWITCH EN"]);
+        plugin.handle_events(&[vim_event("insert")], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH", "SWITCH EN", "SWITCH ZH"]);
+        plugin.handle_events(&[vim_event("visual")], &host.invocation());
+        assert_eq!(calls.borrow().len(), 4);
+    }
+
+    #[test]
+    fn disabling_the_setting_stops_switching_and_re_enabling_applies_it() {
+        let (host, calls) = setup();
+        host.set_setting("enabled", "false");
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert!(calls.borrow().is_empty());
+        assert_eq!(host.status_items()["state"].text, "Off");
+
+        host.set_setting("enabled", "true");
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "settings-changed".into(),
+                data: r#"["enabled"]"#.into(),
+            }],
+            &host.invocation(),
+        );
+        assert_eq!(*calls.borrow(), ["SWITCH ZH"]);
+    }
+
+    #[test]
+    fn pause_is_persisted_and_blocks_switching_until_resumed() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "int x = 1;", &[(0, 3, 0, 3)]);
+        plugin
+            .run_command("toggle", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(
+            host.storage().get("paused").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(host.status_items()["state"].text, "Paused");
+        assert!(calls.borrow().is_empty());
+
+        host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert!(calls.borrow().is_empty());
+
+        // A fresh instance restores the paused state from storage.
+        let mut restored = SmartIme::default();
+        activate(&mut restored, &host);
+        assert!(restored.paused);
+        restored
+            .run_command("toggle", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(
+            host.storage().get("paused").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(*calls.borrow(), ["SWITCH ZH"]);
+    }
+
+    #[test]
+    fn a_failed_helper_notifies_once_and_can_be_retried_with_apply_now() {
+        let (host, calls) = setup();
+        host.on_process("smart-ime-helper", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "ERR MODE_SWITCH_FAILED IME mode stayed EN\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(host.notifications().len(), 1);
+        assert_eq!(host.status_items()["state"].text, "N/A");
+        assert_eq!(calls.borrow().len(), 0);
+
+        // The status command reports the error instead of hiding it.
+        let summary = plugin
+            .run_command("status", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(summary.contains("MODE_SWITCH_FAILED"));
+
+        // A later explicit retry goes through the helper again.
+        plugin
+            .run_command("apply-now", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(host.notifications().len(), 2);
+    }
+
+    #[test]
+    fn background_skip_is_not_a_failure_and_apply_now_explains_it() {
+        let (host, _calls) = setup();
+        host.on_process("smart-ime-helper", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "SKIP NOT_HOST chrome.exe\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert!(plugin.last_skipped);
+        assert!(plugin.last_failure.is_none());
+        assert!(host.notifications().is_empty());
+        assert_ne!(host.status_items()["state"].text, "N/A");
+
+        plugin
+            .run_command("apply-now", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(host.notifications().len(), 1);
+        assert!(
+            host.notifications()[0]
+                .body
+                .contains("not in the foreground")
+        );
+    }
+
+    #[test]
+    fn unsupported_files_never_switch_and_do_not_leave_stale_targets() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor(
+            "/project/README.md",
+            "markdown",
+            "<!-- 注释 -->",
+            &[(0, 6, 0, 6)],
+        );
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert!(calls.borrow().is_empty());
+        assert_eq!(plugin.scene, None);
+        assert!(
+            plugin.summary().contains("不自动切换") || plugin.summary().contains("not switched")
+        );
+    }
+
+    #[test]
+    fn status_bar_click_toggles_and_reports_the_pause_state() {
+        let (host, _calls) = setup();
+        host.set_locale("zh-CN");
+        host.set_setting("enabled", "true");
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "int x = 1;", &[(0, 3, 0, 3)]);
+        plugin
+            .run_command("toggle", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(host.status_items()["state"].text, "暂停");
+        assert!(host.notifications().last().unwrap().body.contains("已暂停"));
+        plugin
+            .run_command("toggle", &host.invocation(), None)
+            .unwrap();
+        assert_ne!(host.status_items()["state"].text, "暂停");
+    }
+}

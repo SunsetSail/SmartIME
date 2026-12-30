@@ -1,0 +1,75 @@
+id = "smartime.openidea"
+name = "Smart IME"
+version = "0.1.0"
+description = "Automatically switches the Windows input method to Chinese inside comments and to English in code. Uses a small bundled native helper that also works when Microsoft Pinyin is the only installed keyboard layout."
+authors = ["Smart IME contributors"]
+license = "LicenseRef-MITNC-1.0"
+change-notes = "0.1.0 — first release: Chinese in comments, English in code, string and Vim options, status bar and pause toggle, with a native Windows helper that works with Chinese-only keyboard layouts."
+categories = ["tools"]
+icon = "icon.svg"
+icon-dark = "icon-dark.svg"
+engines.openidea = "^1.26"
+wasm = "dist/plugin.wasm"
+activation = [
+    "on-startup-finished",
+    "on-event:caret-moved",
+    "on-event:editor-focused",
+    "on-event:input-mode-changed",
+    "on-event:input-method-changed",
+    "on-event:settings-changed",
+    "on-command:*",
+]
+
+[capabilities]
+required = ["events", "events.input", "editor.read", "storage", "process:smart-ime-helper"]
+
+[capabilities.reasons]
+events = "Needed to follow the caret, the focused editor and settings changes so the input method follows the current editing context."
+"events.input" = "Needed to read the operating system input-method state and Vim mode changes."
+"editor.read" = "Needed to read the focused document and caret position to tell comments apart from code."
+"process:smart-ime-helper" = "Needed to run the bundled Windows input-method helper that changes Microsoft Pinyin and other Chinese IMEs between Chinese and English mode while OpenIDEA is the foreground application."
+storage = "Needed to remember whether automatic switching is paused."
+
+[[contributes.commands]]
+id = "toggle"
+title = "Smart IME: Toggle Auto Switch"
+category = "Smart IME"
+
+[[contributes.commands]]
+id = "apply-now"
+title = "Smart IME: Switch According to Current Position"
+category = "Smart IME"
+
+[[contributes.commands]]
+id = "status"
+title = "Smart IME: Show Status"
+category = "Smart IME"
+
+[[contributes.commands]]
+id = "open-settings"
+title = "Smart IME: Open Settings"
+category = "Smart IME"
+
+[[contributes.statusBar]]
+id = "state"
+text = "IME"
+tooltip = "Smart IME: Chinese in comments, English in code"
+command = "toggle"
+align = "right"
+priority = 200
+
+[contributes.settings]
+title = "Smart IME"
+
+[[contributes.settings.pages]]
+id = "general"
+title = "General"
+schema = "settings/general.json"
+
+[[contributes.settings.pages.actions]]
+title = "Apply to Current Position"
+command = "apply-now"
+
+[[contributes.settings.pages.actions]]
+title = "Show Status"
+command = "status"
