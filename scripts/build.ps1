@@ -9,7 +9,8 @@ The helper is a native Rust executable with no third-party crates.
 #>
 [CmdletBinding()]
 param(
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$ForceHelper
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,9 +38,22 @@ if ($LASTEXITCODE -ne 0) { throw 'plugin build failed. Install the target with: 
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
 Copy-Item -Force -LiteralPath (Join-Path $root 'target\wasm32-wasip2\release\smart_ime.wasm') -Destination (Join-Path $root 'dist\plugin.wasm')
 
-& $cargoPath build --release --target x86_64-pc-windows-gnu --manifest-path (Join-Path $root 'helper\Cargo.toml') --color never
-if ($LASTEXITCODE -ne 0) { throw 'helper build failed. Install the target with: rustup target add x86_64-pc-windows-gnu' }
-Copy-Item -Force -LiteralPath (Join-Path $root 'helper\target\x86_64-pc-windows-gnu\release\smart-ime-helper.exe') -Destination (Join-Path $root 'helper\smart-ime-helper.exe')
+$helperManifest = Join-Path $root 'helper\Cargo.toml'
+$helperSource = Join-Path $root 'helper\src\main.rs'
+$helperExe = Join-Path $root 'helper\smart-ime-helper.exe'
+$helperStale = $ForceHelper -or -not (Test-Path -LiteralPath $helperExe -PathType Leaf)
+if (-not $helperStale) {
+    $helperExeTime = (Get-Item -LiteralPath $helperExe).LastWriteTimeUtc
+    $helperStale = (Get-Item -LiteralPath $helperManifest).LastWriteTimeUtc -gt $helperExeTime -or
+        (Get-Item -LiteralPath $helperSource).LastWriteTimeUtc -gt $helperExeTime
+}
+if ($helperStale) {
+    & $cargoPath build --release --target x86_64-pc-windows-gnu --manifest-path $helperManifest --color never
+    if ($LASTEXITCODE -ne 0) { throw 'helper build failed. Install the target with: rustup target add x86_64-pc-windows-gnu' }
+    Copy-Item -Force -LiteralPath (Join-Path $root 'helper\target\x86_64-pc-windows-gnu\release\smart-ime-helper.exe') -Destination $helperExe
+} else {
+    Write-Host "Helper is up to date (use -ForceHelper to rebuild): $helperExe"
+}
 
 Write-Host ''
 Write-Host "Built: $(Join-Path $root 'dist\plugin.wasm')"

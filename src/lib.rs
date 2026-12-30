@@ -121,6 +121,9 @@ fn tr(chinese: &str, english: &str) -> String {
     }
 }
 
+const STATUS_POLL_TIMER: &str = "status-poll";
+const STATUS_POLL_MS: u32 = 500;
+
 #[derive(Default)]
 pub struct SmartIme {
     cfg: Config,
@@ -139,6 +142,8 @@ pub struct SmartIme {
     last_failure: Option<String>,
     /// True when the helper declined because OpenIDEA is not the foreground app.
     last_skipped: bool,
+    /// Whether the IME status polling timer is currently scheduled.
+    poll_armed: bool,
 }
 
 impl SmartIme {
@@ -272,17 +277,70 @@ impl SmartIme {
         host::notify(NotificationLevel::Warning, "Smart IME", &body);
     }
 
+    fn arm_status_poll(&mut self) {
+        if self.poll_armed {
+            return;
+        }
+        if host::schedule(STATUS_POLL_TIMER, STATUS_POLL_MS).is_ok() {
+            self.poll_armed = true;
+        }
+    }
+
+    fn stop_status_poll(&mut self) {
+        if self.poll_armed {
+            host::cancel_schedule(STATUS_POLL_TIMER);
+            self.poll_armed = false;
+        }
+    }
+
+    /// Reads the real IME state without changing it. This catches manual
+    /// switches (Shift, Win+Space, the IME's own floating bar, …) that do not
+    /// produce a context change and may not arrive as IDE events.
+    fn poll_input_status(&mut self) {
+        let args = ["STATUS".to_owned()];
+        let Ok(output) = host::run_process("smart-ime-helper", &args, None) else {
+            return;
+        };
+        if output.status != Some(0) {
+            return;
+        }
+        let line = output
+            .stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        let observed = match line {
+            "OK EN" => Some(Desired::English),
+            "OK ZH" => Some(Desired::Chinese),
+            _ => None,
+        };
+        if let Some(observed) = observed
+            && self.actual != Some(observed)
+        {
+            self.actual = Some(observed);
+            self.refresh_status();
+        }
+    }
+
     fn evaluate(&mut self, ctx: &Invocation, force: bool) {
         if !self.effective_enabled() {
+            self.stop_status_poll();
             self.refresh_status();
             return;
         }
         let Some(editor) = ctx.editor() else {
+            self.stop_status_poll();
             self.scene = None;
             self.last_context = None;
             self.refresh_status();
             return;
         };
+        // Keep polling while an editor is focused, including while the scene
+        // is unchanged or unsupported, so the status bar follows manual IME
+        // switches.
+        self.arm_status_poll();
         let document = match editor.document() {
             Ok(document) => document,
             Err(error) => {
@@ -495,6 +553,7 @@ impl SmartIme {
         self.last_failure = None;
         self.last_skipped = false;
         if self.paused {
+            self.stop_status_poll();
             self.refresh_status();
         } else {
             self.evaluate(ctx, true);
@@ -580,6 +639,7 @@ impl Plugin for SmartIme {
         self.reload_settings();
         self.paused = matches!(host::storage::get("paused"), Ok(Some(value)) if value == "true");
         self.vim_non_insert = false;
+        self.poll_armed = false;
         host::subscribe(EventKind::CaretMoved)?;
         host::subscribe(EventKind::EditorFocused)?;
         host::subscribe(EventKind::InputModeChanged)?;
@@ -594,6 +654,10 @@ impl Plugin for SmartIme {
             ),
         );
         Ok(())
+    }
+
+    fn deactivate(&mut self) {
+        self.stop_status_poll();
     }
 
     fn run_command(
@@ -623,8 +687,13 @@ impl Plugin for SmartIme {
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         let mut need_evaluate = false;
         let mut force = false;
+        let mut poll_tick = false;
         for event in events {
             match event {
+                Event::Timer(id) if id == STATUS_POLL_TIMER => {
+                    self.poll_armed = false;
+                    poll_tick = true;
+                }
                 Event::EditorFocused(_) => {
                     // A fresh editor must be evaluated even if the previous
                     // editor had the same desired language.
@@ -672,7 +741,16 @@ impl Plugin for SmartIme {
         }
         if need_evaluate {
             self.evaluate(ctx, force);
-        } else {
+        }
+        if poll_tick {
+            if self.effective_enabled() && ctx.editor().is_some() {
+                self.poll_input_status();
+                self.arm_status_poll();
+            } else {
+                self.stop_status_poll();
+                self.refresh_status();
+            }
+        } else if !need_evaluate {
             self.refresh_status();
         }
     }
@@ -1079,6 +1157,56 @@ mod tests {
                 .body
                 .contains("not in the foreground")
         );
+    }
+
+    #[test]
+    fn status_polling_tracks_manual_ime_switches_without_a_context_change() {
+        let (host, calls) = setup();
+        let mode = Rc::new(RefCell::new("ZH"));
+        let handler_mode = Rc::clone(&mode);
+        let handler_calls = Rc::clone(&calls);
+        host.on_process("smart-ime-helper", move |args, _stdin| {
+            handler_calls.borrow_mut().push(args.join(" "));
+            let response = if args.first().map(String::as_str) == Some("STATUS") {
+                format!("OK {}\n", *handler_mode.borrow())
+            } else {
+                format!("OK {}\n", args.get(1).map(String::as_str).unwrap_or(""))
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: response,
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(host.status_items()["state"].text, "中");
+        assert_eq!(host.timers().get("status-poll"), Some(&500));
+
+        // The user presses Shift / Win+Space while staying inside the comment.
+        // No caret, mode, or context event fires; the polling tick must notice.
+        *mode.borrow_mut() = "EN";
+        let timer = host.fire_timer("status-poll").unwrap();
+        plugin.handle_events(&[timer], &host.invocation());
+        assert_eq!(host.status_items()["state"].text, "EN");
+        assert_eq!(plugin.actual, Some(Desired::English));
+        assert!(host.timers().contains_key("status-poll"), "polling re-arms");
+        assert_eq!(calls.borrow().last().map(String::as_str), Some("STATUS"));
+        // The manual switch is observed, not overridden by a context switch.
+        assert!(!calls.borrow().iter().any(|call| call == "SWITCH EN"));
+
+        let timer = host.fire_timer("status-poll").unwrap();
+        plugin.handle_events(&[timer], &host.invocation());
+        assert_eq!(host.status_items()["state"].text, "EN");
+
+        // Pausing stops the timer; there is no background polling while paused.
+        plugin
+            .run_command("toggle", &host.invocation(), None)
+            .unwrap();
+        assert!(!host.timers().contains_key("status-poll"));
     }
 
     #[test]
