@@ -657,6 +657,190 @@ mod app {
         }
     }
 
+    // --- UI Automation focus detection -------------------------------------
+    //
+    // The commit message field is a CodeMirror text field outside the regular
+    // editor registry, so OpenIDEA does not emit editor-focused/caret events
+    // for it. UIA exposes the focused DOM element: the commit field is named
+    // "Commit message" / "提交消息", while code editors carry cm-content.
+    // Only the classification leaves the helper; names are never logged.
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_CUIAUTOMATION: Guid = Guid {
+        data1: 0xff48_dba4,
+        data2: 0x60ef,
+        data3: 0x4201,
+        data4: [0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e],
+    };
+    const IID_IUIAUTOMATION: Guid = Guid {
+        data1: 0x30cb_e57d,
+        data2: 0xd9d0,
+        data3: 0x452a,
+        data4: [0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee],
+    };
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const UIA_GET_FOCUSED_ELEMENT_SLOT: usize = 8;
+    const UIA_GET_CURRENT_NAME_SLOT: usize = 23;
+    const UIA_GET_CURRENT_CLASS_NAME_SLOT: usize = 30;
+    const COM_RELEASE_SLOT: usize = 2;
+
+    struct Ole32 {
+        co_initialize_ex: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+        co_create_instance: unsafe extern "system" fn(
+            *const Guid,
+            *mut c_void,
+            u32,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32,
+        co_uninitialize: unsafe extern "system" fn(),
+        sys_free_string: unsafe extern "system" fn(*mut u16),
+    }
+
+    fn ole32() -> Result<&'static Ole32, String> {
+        static API: OnceLock<Result<Ole32, String>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let ole32_name: Vec<u16> = "ole32.dll\0".encode_utf16().collect();
+            let oleaut_name: Vec<u16> = "oleaut32.dll\0".encode_utf16().collect();
+            let ole32_module = load_library_w(ole32_name.as_ptr());
+            let oleaut_module = load_library_w(oleaut_name.as_ptr());
+            if ole32_module.is_null() || oleaut_module.is_null() {
+                return Err("cannot load ole32.dll / oleaut32.dll".to_owned());
+            }
+            Ok(Ole32 {
+                co_initialize_ex: load_proc(ole32_module, b"CoInitializeEx\0"),
+                co_create_instance: load_proc(ole32_module, b"CoCreateInstance\0"),
+                co_uninitialize: load_proc(ole32_module, b"CoUninitialize\0"),
+                sys_free_string: load_proc(oleaut_module, b"SysFreeString\0"),
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    unsafe fn com_slot<T: Copy>(object: *mut c_void, slot: usize) -> T {
+        let vtable = unsafe { *(object as *const *const *const c_void) };
+        let function = unsafe { *vtable.add(slot) };
+        unsafe { std::mem::transmute_copy(&function) }
+    }
+
+    unsafe fn com_release(object: *mut c_void) {
+        if object.is_null() {
+            return;
+        }
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { com_slot(object, COM_RELEASE_SLOT) };
+        unsafe {
+            release(object);
+        }
+    }
+
+    fn bstr_to_string(ptr: *mut u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        unsafe {
+            // BSTR points just past a 4-byte byte-length prefix.
+            let byte_len = *((ptr as *const u8).offset(-4) as *const u32) as usize;
+            let units = std::slice::from_raw_parts(ptr, byte_len / 2);
+            String::from_utf16_lossy(units)
+        }
+    }
+
+    fn classify_focus(name: &str, class_name: &str) -> &'static str {
+        let name = name.trim().to_lowercase();
+        let class_name = class_name.to_lowercase();
+        if name.contains("commit message") || name.contains("提交消息") || name.contains("提交信息")
+        {
+            "COMMIT"
+        } else if class_name.contains("cm-content") {
+            "EDITOR"
+        } else {
+            "OTHER"
+        }
+    }
+
+    fn uia_focus_kind() -> Result<&'static str, String> {
+        let ole = ole32()?;
+        unsafe {
+            let init = (ole.co_initialize_ex)(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            if init < 0 {
+                return Err(format!("CoInitializeEx failed: 0x{:08X}", init as u32));
+            }
+            let mut automation: *mut c_void = std::ptr::null_mut();
+            let created = (ole.co_create_instance)(
+                &CLSID_CUIAUTOMATION,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IUIAUTOMATION,
+                &mut automation,
+            );
+            if created < 0 || automation.is_null() {
+                (ole.co_uninitialize)();
+                return Err(format!(
+                    "CoCreateInstance(CUIAutomation) failed: 0x{:08X}",
+                    created as u32
+                ));
+            }
+
+            let get_focused: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                com_slot(automation, UIA_GET_FOCUSED_ELEMENT_SLOT);
+            let mut element: *mut c_void = std::ptr::null_mut();
+            let focused = get_focused(automation, &mut element);
+            let mut kind = "OTHER";
+            if focused >= 0 && !element.is_null() {
+                let get_name: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                    com_slot(element, UIA_GET_CURRENT_NAME_SLOT);
+                let get_class: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                    com_slot(element, UIA_GET_CURRENT_CLASS_NAME_SLOT);
+                let mut name_ptr: *mut u16 = std::ptr::null_mut();
+                let mut class_ptr: *mut u16 = std::ptr::null_mut();
+                let name_result = get_name(element, &mut name_ptr);
+                let class_result = get_class(element, &mut class_ptr);
+                let name = if name_result >= 0 {
+                    bstr_to_string(name_ptr)
+                } else {
+                    String::new()
+                };
+                let class_name = if class_result >= 0 {
+                    bstr_to_string(class_ptr)
+                } else {
+                    String::new()
+                };
+                kind = classify_focus(&name, &class_name);
+                if !name_ptr.is_null() {
+                    (ole.sys_free_string)(name_ptr);
+                }
+                if !class_ptr.is_null() {
+                    (ole.sys_free_string)(class_ptr);
+                }
+                com_release(element);
+            }
+            com_release(automation);
+            (ole.co_uninitialize)();
+            Ok(kind)
+        }
+    }
+
+    fn query_focus() -> String {
+        match ensure_host_foreground() {
+            Err(skip) => skip,
+            Ok(_) => match uia_focus_kind() {
+                Ok(kind) => format!("OK {kind}"),
+                Err(error) => format!("ERR UIA {error}"),
+            },
+        }
+    }
+
     fn switch_to(target: &str) -> String {
         let mode = target.trim().to_uppercase();
         let mut canonical = match mode.as_str() {
@@ -836,6 +1020,7 @@ mod app {
             "PING" => ("OK PONG".to_owned(), false),
             "STATUS" => (query_status(), false),
             "SWITCH" => (switch_to(argument), false),
+            "FOCUS" => (query_focus(), false),
             "DIAG" => (diagnostic(), false),
             "SET_HOST" => {
                 if valid_host_filter(argument) {

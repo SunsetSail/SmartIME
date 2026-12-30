@@ -121,6 +121,9 @@ fn tr(chinese: &str, english: &str) -> String {
     }
 }
 
+const FOCUS_POLL_TIMER: &str = "focus-poll";
+const FOCUS_POLL_MS: u32 = 300;
+
 #[derive(Default)]
 pub struct SmartIme {
     cfg: Config,
@@ -139,6 +142,15 @@ pub struct SmartIme {
     last_failure: Option<String>,
     /// True when the helper declined because OpenIDEA is not the foreground app.
     last_skipped: bool,
+    /// Whether the focus-polling timer is currently scheduled.
+    focus_poll_armed: bool,
+    /// True while the commit message field owns the keyboard focus.
+    commit_focused: bool,
+    /// Persistent helper child used for cheap focus checks.
+    focus_child: Option<host::Child>,
+    focus_child_buffer: String,
+    #[cfg(test)]
+    test_focus_response: Option<String>,
 }
 
 impl SmartIme {
@@ -272,11 +284,151 @@ impl SmartIme {
         host::notify(NotificationLevel::Warning, "Smart IME", &body);
     }
 
+    fn ensure_focus_poll(&mut self) {
+        if self.focus_poll_armed || !self.effective_enabled() {
+            return;
+        }
+        if host::schedule(FOCUS_POLL_TIMER, FOCUS_POLL_MS).is_ok() {
+            self.focus_poll_armed = true;
+        }
+    }
+
+    fn stop_focus_poll(&mut self) {
+        if self.focus_poll_armed {
+            host::cancel_schedule(FOCUS_POLL_TIMER);
+            self.focus_poll_armed = false;
+        }
+    }
+
+    fn last_response_line(stdout: &str) -> Option<String> {
+        stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    }
+
+    #[cfg(not(test))]
+    fn focus_child_request(&mut self, command: &str) -> Option<String> {
+        let child = self.focus_child.take()?;
+        let mut response = None;
+        if child.write(&format!("{command}\n")).is_ok() {
+            for _ in 0..25 {
+                let chunk = match child.wait(4) {
+                    Ok(chunk) => chunk,
+                    Err(_) => break,
+                };
+                if !chunk.stdout.is_empty() {
+                    self.focus_child_buffer.push_str(&chunk.stdout);
+                    if let Some(pos) = self.focus_child_buffer.find('\n') {
+                        let line = self.focus_child_buffer[..pos].trim().to_owned();
+                        self.focus_child_buffer.drain(..=pos);
+                        if !line.is_empty() {
+                            response = Some(line);
+                            break;
+                        }
+                    }
+                }
+                if chunk.status.is_some() {
+                    break;
+                }
+            }
+        }
+        if response.is_some() {
+            self.focus_child = Some(child);
+        }
+        response
+    }
+
+    fn focus_probe_request(&mut self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(response) = self.test_focus_response.take() {
+            return Some(response);
+        }
+        // Production keeps one helper process alive so the UIA query does not
+        // pay process startup and COM initialization on every poll.
+        #[cfg(not(test))]
+        for _ in 0..2 {
+            if self.focus_child.is_none() {
+                let command = host::Command::new("smart-ime-helper");
+                match host::start(&command, None) {
+                    Ok(child) => {
+                        self.focus_child = Some(child);
+                        self.focus_child_buffer.clear();
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(line) = self.focus_child_request("FOCUS") {
+                return Some(line);
+            }
+            self.focus_child = None;
+            self.focus_child_buffer.clear();
+        }
+        // One-shot fallback (and the path used by unit tests).
+        let args = ["FOCUS".to_owned()];
+        let output = host::run_process("smart-ime-helper", &args, None).ok()?;
+        if output.status != Some(0) {
+            return None;
+        }
+        Self::last_response_line(&output.stdout)
+    }
+
+    fn poll_focus_and_switch(&mut self, ctx: &Invocation) -> bool {
+        let Some(line) = self.focus_probe_request() else {
+            return false;
+        };
+        match line.as_str() {
+            "OK COMMIT" => {
+                if !self.commit_focused || self.last_skipped {
+                    self.commit_focused = true;
+                    self.last_skipped = false;
+                    self.last_context = Some(Desired::Chinese);
+                    self.execute_switch(Desired::Chinese);
+                    self.refresh_status();
+                }
+                true
+            }
+            "OK EDITOR" => {
+                let was_commit = self.commit_focused;
+                self.commit_focused = false;
+                if was_commit {
+                    self.last_skipped = false;
+                    if ctx.editor().is_some() {
+                        self.evaluate(ctx, false);
+                    } else {
+                        self.last_context = None;
+                        self.refresh_status();
+                    }
+                }
+                true
+            }
+            "OK OTHER" => {
+                self.commit_focused = false;
+                true
+            }
+            other if other.starts_with("SKIP ") => {
+                // OpenIDEA lost the foreground; re-entering the commit field
+                // should trigger the switch again when the window returns.
+                self.commit_focused = false;
+                true
+            }
+            other if other.starts_with("OK ") => {
+                self.commit_focused = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn evaluate(&mut self, ctx: &Invocation, force: bool) {
         if !self.effective_enabled() {
+            self.stop_focus_poll();
             self.refresh_status();
             return;
         }
+        self.ensure_focus_poll();
         let Some(editor) = ctx.editor() else {
             self.scene = None;
             self.last_context = None;
@@ -424,6 +576,7 @@ impl SmartIme {
 
     fn toggle(&mut self, ctx: &Invocation) -> Result<(), Error> {
         if !self.cfg.enabled {
+            self.stop_focus_poll();
             host::notify(
                 NotificationLevel::Info,
                 "Smart IME",
@@ -440,6 +593,8 @@ impl SmartIme {
         self.last_failure = None;
         self.last_skipped = false;
         if self.paused {
+            self.commit_focused = false;
+            self.stop_focus_poll();
             self.refresh_status();
         } else {
             self.evaluate(ctx, true);
@@ -525,6 +680,10 @@ impl Plugin for SmartIme {
         self.reload_settings();
         self.paused = matches!(host::storage::get("paused"), Ok(Some(value)) if value == "true");
         self.vim_non_insert = false;
+        self.focus_poll_armed = false;
+        self.commit_focused = false;
+        self.focus_child = None;
+        self.focus_child_buffer.clear();
         host::subscribe(EventKind::CaretMoved)?;
         host::subscribe(EventKind::EditorFocused)?;
         host::subscribe(EventKind::InputModeChanged)?;
@@ -541,13 +700,21 @@ impl Plugin for SmartIme {
         Ok(())
     }
 
+    fn deactivate(&mut self) {
+        self.stop_focus_poll();
+        if let Some(child) = self.focus_child.take() {
+            let _ = child.kill();
+        }
+        self.commit_focused = false;
+    }
+
     fn run_command(
         &mut self,
         id: &str,
         ctx: &Invocation,
         _arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
-        match id {
+        let result = match id {
             "toggle" => {
                 self.toggle(ctx)?;
                 Ok(None)
@@ -562,14 +729,25 @@ impl Plugin for SmartIme {
                 Ok(None)
             }
             other => Err(Error::NotFound(format!("command {other}"))),
+        };
+        if self.effective_enabled() {
+            self.ensure_focus_poll();
+        } else {
+            self.stop_focus_poll();
         }
+        result
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         let mut need_evaluate = false;
         let mut force = false;
+        let mut poll_tick = false;
         for event in events {
             match event {
+                Event::Timer(id) if id == FOCUS_POLL_TIMER => {
+                    self.focus_poll_armed = false;
+                    poll_tick = true;
+                }
                 Event::EditorFocused(_) => {
                     // A fresh editor must be evaluated even if the previous
                     // editor had the same desired language.
@@ -617,8 +795,22 @@ impl Plugin for SmartIme {
         }
         if need_evaluate {
             self.evaluate(ctx, force);
-        } else {
+        } else if !poll_tick {
             self.refresh_status();
+        }
+        if poll_tick {
+            if self.effective_enabled() {
+                if self.poll_focus_and_switch(ctx) {
+                    self.ensure_focus_poll();
+                }
+            } else {
+                self.stop_focus_poll();
+                self.refresh_status();
+            }
+        } else if self.effective_enabled() {
+            self.ensure_focus_poll();
+        } else {
+            self.stop_focus_poll();
         }
     }
 }
@@ -1073,5 +1265,46 @@ mod tests {
             .run_command("toggle", &host.invocation(), None)
             .unwrap();
         assert!(icon_active(&host), "the colored plugin icon is visible");
+    }
+
+    #[test]
+    fn commit_message_focus_switches_to_chinese_and_editor_focus_restores_code() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "int x = 1;", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH EN"]);
+        assert_eq!(host.timers().get("focus-poll"), Some(&300));
+
+        // The user clicks the commit message box. OpenIDEA emits no editor or
+        // caret event there, so the focus poll detects it through UI Automation.
+        plugin.test_focus_response = Some("OK COMMIT".to_owned());
+        let timer = host.fire_timer("focus-poll").unwrap();
+        plugin.handle_events(&[timer], &host.invocation());
+        assert!(plugin.commit_focused);
+        assert_eq!(*calls.borrow(), ["SWITCH EN", "SWITCH ZH"]);
+        assert!(host.timers().contains_key("focus-poll"));
+
+        // Staying in the commit field does not re-switch or fight a manual
+        // English switch inside the message.
+        plugin.test_focus_response = Some("OK COMMIT".to_owned());
+        let timer = host.fire_timer("focus-poll").unwrap();
+        plugin.handle_events(&[timer], &host.invocation());
+        assert_eq!(calls.borrow().len(), 2);
+
+        // Returning to the code editor restores the code context (English).
+        plugin.test_focus_response = Some("OK EDITOR".to_owned());
+        let timer = host.fire_timer("focus-poll").unwrap();
+        plugin.handle_events(&[timer], &host.invocation());
+        assert!(!plugin.commit_focused);
+        assert_eq!(*calls.borrow(), ["SWITCH EN", "SWITCH ZH", "SWITCH EN"]);
+        assert!(host.timers().contains_key("focus-poll"));
+
+        // Pausing stops the focus polling timer.
+        plugin
+            .run_command("toggle", &host.invocation(), None)
+            .unwrap();
+        assert!(!host.timers().contains_key("focus-poll"));
     }
 }
