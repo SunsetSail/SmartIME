@@ -51,10 +51,22 @@ title = "Smart IME: Open Settings"
 category = "Smart IME"
 
 [[contributes.statusBar]]
-id = "state"
-text = "IME"
-tooltip = "Smart IME: Chinese in comments, English in code"
+id = "state-on"
+icon = "icon.svg"
+iconDark = "icon-dark.svg"
+tooltip = "Smart IME: automatic switching enabled · click to disable"
 command = "toggle"
+when = "plugin.smartime.openidea.active"
+align = "right"
+priority = 200
+
+[[contributes.statusBar]]
+id = "state-off"
+icon = "status-icon-off.svg"
+iconDark = "status-icon-off-dark.svg"
+tooltip = "Smart IME: automatic switching disabled · click to enable"
+command = "toggle"
+when = "!plugin.smartime.openidea.active"
 align = "right"
 priority = 200
 
