@@ -2,7 +2,7 @@
 
 **在注释里自动切到中文输入法，在代码里自动切回英文输入法**。
 
-这是一个 OpenIDEA 原生 WASM 插件（Rust + `openidea-plugin` SDK，插件 API 1.26）。插件搭配一个轻量本机助手 `smart-ime-helper.exe`，用于真正切换 Windows 输入法状态；**即使系统只安装了微软拼音等中文输入法、没有单独的英文键盘布局，也能在中文/英文模式之间切换**。插件包 `.oiplugin` 与本机助手分别发布在 [GitHub Releases](https://github.com/SunsetSail/SmartIME/releases)。
+这是一个 OpenIDEA 原生 WASM 插件（Rust + `openidea-plugin` SDK，插件 API 1.26）。插件搭配一个轻量本机助手 `smart-ime-helper.exe`，用于真正切换 Windows 输入法状态；**即使系统只安装了微软拼音等中文输入法、没有单独的英文键盘布局，也能在中文/英文模式之间切换**。插件包 `.oiplugin` 与本机助手分别发布在 [GitHub Releases](https://github.com/SunsetSail/SmartIME/releases/latest)。
 
 已验证的环境：Windows 11、OpenIDEA 0.1.63（插件 API 1.26）与 0.1.64（插件 API 1.27）、微软拼音（仅安装中文键盘布局）。光标位于行注释、文档注释或块注释时，WebView2 焦点窗口的实际 IME 状态切换为 `open=1, conv=1`（中文）；位于代码或字符串时切换为 `open=0, conv=0`（英文）。
 
@@ -29,7 +29,7 @@
 
 ## 安装
 
-发布页：<https://github.com/SunsetSail/SmartIME/releases>。发布后将提供：
+发布页：<https://github.com/SunsetSail/SmartIME/releases/latest>。发布页提供：
 
 - `smartime.openidea-0.1.0.oiplugin`：OpenIDEA 插件包（WASM，不包含本机助手）。
 - `smart-ime-helper-0.1.0-win-x64.zip`：Windows 本机助手及安装脚本。

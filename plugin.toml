@@ -27,7 +27,7 @@ required = ["events", "events.input", "editor.read", "storage", "process:smart-i
 events = "Needed to follow the caret, the focused editor and settings changes so the input method follows the current editing context."
 "events.input" = "Needed to read the operating system input-method state and Vim mode changes."
 "editor.read" = "Needed to read the focused document and caret position to tell comments apart from code."
-"process:smart-ime-helper" = "Needed to run the Windows input-method helper, which changes Microsoft Pinyin and other Chinese IMEs between Chinese and English mode while OpenIDEA is the foreground application. Download the helper (Windows x64 latest release asset): https://github.com/SunsetSail/SmartIME/releases"
+"process:smart-ime-helper" = "Needed to run the Windows input-method helper, which changes Microsoft Pinyin and other Chinese IMEs between Chinese and English mode while OpenIDEA is the foreground application. Download the helper (Windows x64): https://github.com/SunsetSail/SmartIME/releases/download/v0.1.0/smart-ime-helper-0.1.0-win-x64.zip"
 storage = "Needed to remember whether automatic switching is paused."
 
 [[contributes.commands]]
