@@ -4,20 +4,20 @@
 
 这是一个 OpenIDEA 原生 WASM 插件（Rust + `openidea-plugin` SDK，插件 API 1.26）。插件搭配一个轻量本机助手 `smart-ime-helper.exe`，用于真正切换 Windows 输入法状态；**即使系统只安装了微软拼音等中文输入法、没有单独的英文键盘布局，也能在中文/英文模式之间切换**。插件包 `.oiplugin` 与本机助手分别发布在 [GitHub Releases](https://github.com/SunsetSail/SmartIME/releases/latest)。
 
-已验证的环境：Windows 11、OpenIDEA 0.1.63（插件 API 1.26）与 0.1.64（插件 API 1.27）、微软拼音（仅安装中文键盘布局）。光标位于行注释、文档注释或块注释时，WebView2 焦点窗口的实际 IME 状态切换为 `open=1, conv=1`（中文）；位于代码或字符串时切换为 `open=0, conv=0`（英文）。
+已验证的环境：Windows 11、OpenIDEA 0.1.63（插件 API 1.26）与 0.1.64（插件 API 1.27）。在仅安装微软拼音（只有中文键盘布局）时，光标位于行注释、文档注释或块注释时 WebView2 焦点窗口的实际 IME 状态切换为 `open=1, conv=1`（中文），位于代码或字符串时切换为 `open=0, conv=0`（英文）。在同时安装多个中文输入法和美式键盘（`04090409`）时，从注释切到代码不会再切到美式键盘，而是保持在中文键盘内用 Shift 切换到输入法的英文状态；从代码切回注释再切回中文状态。
 
 ## 功能
 
 - **注释 → 中文，代码 → 英文**：行注释、块注释、文档注释在进入时切换到中文；离开注释进入代码时切回英文。
 - **真正操作系统输入法**：不是只改 IDE 里的图标。助手通过 IMM32 操作 WebView2 实际焦点窗口的 IME 状态，并回读结果确认后才算成功。
-- **兼容只有中文布局的 Windows**：没有独立英文键盘布局时，直接切换中文 IME 的英文/中文模式；如果有英文布局，也会优先使用它。
+- **兼容多种输入法环境**：没有独立英文键盘布局时，直接切换中文 IME 的英文/中文模式；同时安装多个中文输入法和美式键盘时，切中文会切到中文键盘，切英文则保留中文键盘并用 Shift 切换输入法的英文状态，不会在多个输入法之间反复轮换。
 - **先判断语法，再切换**：字符串里的 `//`、`#`、`--` 不会被误判为注释；支持转义、原始字符串、嵌套块注释、多行字符串等常见情况。
 - **尊重手动切换**：在同一个场景内（例如同一段注释中）手动切到英文后，光标在同一场景内移动不会立刻抢回输入法；离开该场景再进入时才会重新自动切换。
 - **字符串策略可选**：默认把字符串当代码（英文）；可在设置中改为字符串内也使用中文，适合经常在字符串或 Python 文档字符串里写中文的用户。
 - **Vim 模式联动**：Vim 处于 Normal / Visual / Command 等非插入模式时保持英文，避免 `dd`、`yy`、`/` 被中文输入法截获；进入 Insert / Replace 后重新按代码或注释场景决定中英文。
 - **Git 提交消息自动中文**：点击 OpenIDEA 的 Git **提交消息** 输入框时自动切到中文；焦点回到代码编辑器后，会根据光标所在代码/注释场景恢复对应输入法。
 - **状态栏图标开关**：右下角不显示文字或输入法状态，只显示插件图标。启用时显示彩色插件图标，禁用时显示同款灰色图标；点击图标切换启用/禁用，状态会持久化，悬停可查看提示。
-- **命令与设置**：支持「立即按当前位置切换」「查看状态」「打开设置」。
+- **命令与设置**：支持「立即按当前位置切换」「查看状态」「打开设置」；设置页提供「切换到英文」「切换到中文」按钮，点击立即切换当前输入法状态。
 - **安全边界**：助手只在当前前台应用是 OpenIDEA 时才动作，切到浏览器、聊天软件等其他应用后不会改动它们的输入法；不联网、不读取文档内容。
 
 ## 系统要求
@@ -25,19 +25,19 @@
 - **Windows 10 / 11**。当前版本的切换逻辑只针对 Windows；Linux/macOS 上不会切换系统输入法。
 - **OpenIDEA 0.1.63 或更新版本**（插件 API `^1.26`）。
 - **无需额外运行时**：助手是原生 Rust 可执行文件（约 300 KB），只依赖 Windows 自带的系统 DLL，不需要 .NET、Python 或 Node.js。
-- 至少安装一个中文输入法（如微软拼音）。要使用英文模式，中文输入法自身需要支持英文模式（微软拼音默认支持）。
+- 至少安装一个中文输入法（如微软拼音）。如果没有独立的英文键盘布局，要使用英文模式，中文输入法自身需要支持英文模式（微软拼音默认支持）。
 
 ## 安装
 
 发布页：<https://github.com/SunsetSail/SmartIME/releases/latest>。发布页提供：
 
-- `smartime.openidea-0.1.0.oiplugin`：OpenIDEA 插件包（WASM，不包含本机助手）。
-- `smart-ime-helper-0.1.0-win-x64.zip`：Windows 本机助手及安装脚本。
+- `smartime.openidea-0.1.1.oiplugin`：OpenIDEA 插件包（WASM，不包含本机助手）。
+- `smart-ime-helper-0.1.1-win-x64.zip`：Windows 本机助手及安装脚本。
 - `SHA256SUMS.txt`：上面两个文件的 SHA-256 校验值。
 
 ### 1. 安装本机助手
 
-下载并解压 `smart-ime-helper-0.1.0-win-x64.zip`。在解压后的目录（含 `helper\` 和 `scripts\`）中执行：
+下载并解压 `smart-ime-helper-0.1.1-win-x64.zip`。在解压后的目录（含 `helper\` 和 `scripts\`）中执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-helper.ps1
@@ -51,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-helper.ps1
 
 **方式 A：从 GitHub Release 安装**
 
-在 **设置 › 插件** 的齿轮菜单选择 **从磁盘安装插件…**，选中下载的 `smartime.openidea-0.1.0.oiplugin`。
+在 **设置 › 插件** 的齿轮菜单选择 **从磁盘安装插件…**，选中下载的 `smartime.openidea-0.1.1.oiplugin`。
 
 **方式 B：从源码安装 / 链接开发目录**
 
@@ -61,7 +61,7 @@ openidea-plugin link
 
 打开 **设置 › 插件**，在「为开发而链接」分组中找到 **Smart IME**。如果尚未授权，点击 **查看权限…** → **允许**。
 
-也可以先在仓库根目录执行 `openidea-plugin pack . --out smart-ime-0.1.0.oiplugin` 打包，再通过 **从磁盘安装插件…** 选择生成的 `.oiplugin`。
+也可以先在仓库根目录执行 `openidea-plugin pack . --out smart-ime-0.1.1.oiplugin` 打包，再通过 **从磁盘安装插件…** 选择生成的 `.oiplugin`。
 
 > OpenIDEA 的 `process:` 权限按 PATH 解析助手，或使用你在权限项中手动选择的程序；`.oiplugin` 本身不会携带 `smart-ime-helper.exe`，所以请先完成第 1 步，或在权限处用「选择可执行文件…」手动选中助手。
 
@@ -98,12 +98,15 @@ openidea-plugin link
    - `Smart IME: 开启/暂停自动切换`
    - `Smart IME: 按当前位置立即切换`
    - `Smart IME: 查看当前状态`
+   - `Smart IME: 切换到英文`
+   - `Smart IME: 切换到中文`
    - `Smart IME: 打开设置`
 
 ### 行为细节
 
 - **只在场景变化时触发**：停留在同一段注释或同一行代码中移动光标/打字，不会反复调用助手。
 - **手动切换优先**：场景不变时，手动切换中英文后不会被立即改回。想立刻恢复自动规则，可运行「按当前位置立即切换」，或离开并重新进入该场景。
+- **设置页切换按钮**：设置页的「切换到英文」「切换到中文」会直接操作当前 OpenIDEA 输入法并提示结果，即使自动切换已暂停也可用。
 - **切换时机**：输入 `//`、`/*`、`#` 等注释标记后切换到中文；删除/关闭标记回到代码时切回英文。
 - **提交消息输入框**：点击 Git 提交消息框（Commit 工具窗口或提交对话框）时，插件会在大约 0.3 秒内切换到中文；离开提交消息框回到代码编辑器时恢复代码场景。提交消息框内手动切换中英文后不会被反复覆盖。
 - **回到 OpenIDEA 时重试**：助手在 OpenIDEA 不是前台应用时会返回 `SKIP` 并保持其他应用输入法不变；切回 OpenIDEA、重新聚焦编辑器时，插件会自动重试。
@@ -121,6 +124,8 @@ openidea-plugin link
 | Vim 普通模式保持英文 (`respectVimMode`) | 开 | Normal / Visual / Command 等非插入模式强制英文；Insert / Replace 跟随场景 |
 
 > 设置对话框上的 **取消** 不会应用修改。设置改动后，插件会自动按当前光标位置重新评估并切换。
+
+设置页底部有两个直接切换按钮：**「切换到英文」** 和 **「切换到中文」**。点击后立即切换当前输入法状态并给出提示；在中文键盘下切到英文时，助手不会切换到美式键盘，而是用 Shift 切换输入法自身的英文状态。
 
 ## 支持的场景
 
@@ -156,10 +161,11 @@ openidea-plugin link
 1. 插件调用 `smart-ime-helper.exe SWITCH EN` 或 `SWITCH ZH`。
 2. 助手检查当前前台窗口所属进程；不是 OpenIDEA 就返回 `SKIP NOT_HOST <exe>`，不触碰其他应用。
 3. 枚举前台 OpenIDEA 窗口的焦点子窗口（WebView2 的 `Chrome_WidgetWin_1`）以及顶层 `Tauri Window`。
-4. 如果系统安装了独立英文键盘布局，优先用 `WM_INPUTLANGCHANGEREQUEST` 切换布局（忽略时回退到系统 `Win+Space` 语言热键）；否则直接操作当前中文布局的 IME 模式。
-5. 通过 `WM_IME_CONTROL`（`IMC_SETOPENSTATUS` / `IMC_SETCONVERSIONMODE`）以及 `ImmSetOpenStatus` / `ImmSetConversionStatus` 把焦点窗口切到中文或英文模式；若 IME 不响应 IMM 控制，再回退到模拟一次 `Shift`（仅当没有物理修饰键按下且前台仍是 OpenIDEA 时）。
-6. 设置后回读真实状态（`open` / `conversion`），只有得到目标模式才输出 `OK ZH` / `OK EN`。插件只有在收到 `OK` 后才记录切换成功，不再用“命令返回成功”猜测结果。
-7. 自动切换开启期间，插件通过一个常驻 helper 子进程每 300ms 查询一次 `FOCUS`。helper 使用 Windows 自带的 UI Automation 识别当前焦点元素：Git 提交消息框返回 `OK COMMIT`，代码编辑器返回 `OK EDITOR`，其他界面返回 `OK OTHER`。插件据此在进入提交消息框时切到中文，回到代码编辑器时重新按代码/注释场景评估。
+4. 切到中文时，如果焦点窗口当前不是中文键盘布局，用 `WM_INPUTLANGCHANGEREQUEST` 切到已安装的中文键盘：先发给焦点子窗口，没有响应再发给顶层窗口；两者都未生效时才最多回退一次系统 `Win+Space` 语言热键，避免在多个输入法之间反复轮换。切到英文时**不切换到美式键盘**，而是保留当前中文键盘，用 Shift 将输入法切到英文状态（Shift 未生效时再回退到 IMM 控制）；只有当前已经是英文键盘布局时直接返回 `OK EN`。
+5. 布局检查与回读以**实际获得焦点的子窗口线程**为准。WebView2 子窗口和顶层 Tauri 窗口可能位于不同线程并持有不同布局（例如顶层仍是中文、编辑器焦点已是美式键盘，或反过来）；不能只看顶层窗口线程。若焦点窗口使用非中文键盘布局（如美式键盘），无论是否残留旧的 IME 上下文，都按英文模式处理。
+6. 通过 `WM_IME_CONTROL`（`IMC_SETOPENSTATUS` / `IMC_SETCONVERSIONMODE`）以及 `ImmSetOpenStatus` / `ImmSetConversionStatus` 把焦点窗口切到中文或英文模式；若 IME 不响应 IMM 控制，再回退到模拟一次 `Shift`（仅当没有物理修饰键按下、当前焦点布局是中文且前台仍是 OpenIDEA 时）。
+7. 设置后回读真实状态（焦点窗口线程的键盘布局、`open` / `conversion`），只有得到目标模式才输出 `OK ZH` / `OK EN`。插件只有在收到 `OK` 后才记录切换成功，不再用“命令返回成功”猜测结果。
+8. 自动切换开启期间，插件通过一个常驻 helper 子进程每 300ms 查询一次 `FOCUS`。helper 使用 Windows 自带的 UI Automation 识别当前焦点元素：Git 提交消息框返回 `OK COMMIT`，代码编辑器返回 `OK EDITOR`，其他界面返回 `OK OTHER`。插件据此在进入提交消息框时切到中文，回到代码编辑器时重新按代码/注释场景评估。
 
 ### 为什么不用 OpenIDEA 自带的 `inputMethod.*` 动作？
 
@@ -215,6 +221,8 @@ smart-ime-helper.exe STATUS
 # 查询当前焦点类型（COMMIT / EDITOR / OTHER，只读）
 smart-ime-helper.exe FOCUS
 ```
+
+`DIAG` 中的 `hkl` 是实际焦点子窗口线程的布局，`top` 是顶层窗口线程的布局；两者不一致是正常现象，切换时以 `hkl` 为准。
 
 输出示例（窗口句柄和进程号为示意）：
 

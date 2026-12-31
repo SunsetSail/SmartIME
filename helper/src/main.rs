@@ -13,6 +13,9 @@
 //!
 //! If an English keyboard layout is installed, the helper switches to it with
 //! WM_INPUTLANGCHANGEREQUEST (falling back to Win+Space) for the English target.
+//! WebView2's focused child window and the top-level Tauri window can be on
+//! different threads with different keyboard layouts, so layout checks and
+//! readback follow the focused child window's thread.
 //!
 //! Commands (one per line or as positional arguments):
 //!   PING | STATUS | DIAG | SWITCH EN|ZH|TOGGLE | SET_HOST <name> | QUIT
@@ -352,6 +355,29 @@ mod app {
         unsafe { get_keyboard_layout(thread) }
     }
 
+    fn window_thread(hwnd: Hwnd) -> u32 {
+        let mut pid = 0u32;
+        unsafe { get_window_thread_process_id(hwnd, &mut pid) }
+    }
+
+    /// The keyboard layout attached to the window that owns focus.
+    ///
+    /// WebView2's focused child window runs on a different thread than the
+    /// top-level Tauri window. Their layouts can diverge: the top-level thread
+    /// may still report US while the editor is actually typing with a Chinese
+    /// layout (or the reverse). Layout checks and readback must use the
+    /// focused child's thread, not the foreground top-level window's thread.
+    fn active_layout(fg: Hwnd, fg_thread: u32, windows: &[Hwnd]) -> (Hwnd, Hkl) {
+        let hwnd = windows.first().copied().unwrap_or(fg);
+        let thread = window_thread(hwnd);
+        let layout = if thread != 0 {
+            current_layout(thread)
+        } else {
+            current_layout(fg_thread)
+        };
+        (hwnd, layout)
+    }
+
     fn installed_layouts() -> Vec<Hkl> {
         let count = unsafe { get_keyboard_layout_list(0, std::ptr::null_mut()) };
         if count <= 0 {
@@ -384,6 +410,18 @@ mod app {
 
     // -1 unknown, 0 English/alphanumeric, 1 Chinese/native.
     fn read_window_ime_state(hwnd: Hwnd) -> i32 {
+        // A non-Chinese keyboard layout (for example the US layout) means
+        // English regardless of any stale IME context left on the window.
+        // WebView2 can keep an old conversion mode after its layout changes,
+        // so reading that state alone would report ZH while the user types
+        // with the US layout.
+        let thread = window_thread(hwnd);
+        if thread != 0 {
+            let layout = current_layout(thread);
+            if !layout.is_null() && primary_language(layout) != LANG_CHINESE {
+                return 0;
+            }
+        }
         with_thread_attached(hwnd, || unsafe {
             let himc = imm_get_context(hwnd);
             if !himc.is_null() {
@@ -538,6 +576,14 @@ mod app {
             return true;
         }
 
+        // Switching from Chinese to English must stay on the Chinese keyboard
+        // layout. Toggling the IME's own Chinese/English state with Shift keeps
+        // the selected Chinese input method active and avoids cycling through
+        // every installed keyboard layout (including the US layout).
+        if !chinese && try_toggle_with_shift(false, fg, fg_thread, windows, detail) {
+            return true;
+        }
+
         for hwnd in windows {
             apply_ime_state(*hwnd, chinese);
         }
@@ -548,7 +594,21 @@ mod app {
 
         // Some IMEs only honor their own Shift shortcut for switching between
         // Chinese and English within the same Chinese keyboard layout.
-        if primary_language(current_layout(fg_thread)) != LANG_CHINESE {
+        if chinese && try_toggle_with_shift(true, fg, fg_thread, windows, detail) {
+            return true;
+        }
+        false
+    }
+
+    fn try_toggle_with_shift(
+        chinese: bool,
+        fg: Hwnd,
+        fg_thread: u32,
+        windows: &[Hwnd],
+        detail: &mut String,
+    ) -> bool {
+        let desired = i32::from(chinese);
+        if primary_language(active_layout(fg, fg_thread, windows).1) != LANG_CHINESE {
             *detail = "layout is not Chinese".to_owned();
             return false;
         }
@@ -584,27 +644,37 @@ mod app {
         if target_hkl.is_null() {
             return false;
         }
-        if primary_language(current_layout(fg_thread)) == target_language {
+        if primary_language(active_layout(fg, fg_thread, windows).1) == target_language {
             return true;
         }
 
-        for hwnd in windows {
+        let focus = active_layout(fg, fg_thread, windows).0;
+        // Try the focused WebView2 child first. Its thread owns the layout that
+        // matches what the user types into. Only fall back to the top-level
+        // window if the child ignored the request.
+        let mut targets = Vec::with_capacity(2);
+        add_unique(&mut targets, focus);
+        add_unique(&mut targets, fg);
+        for hwnd in targets {
             unsafe {
-                post_message_w(*hwnd, WM_INPUTLANGCHANGEREQUEST, 0, target_hkl as isize);
+                post_message_w(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, target_hkl as isize);
             }
-        }
-        for _ in 0..20 {
-            thread::sleep(Duration::from_millis(10));
-            if primary_language(current_layout(fg_thread)) == target_language {
-                return true;
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(10));
+                if primary_language(active_layout(fg, fg_thread, windows).1) == target_language {
+                    return true;
+                }
             }
         }
 
-        // Some windows ignore WM_INPUTLANGCHANGEREQUEST. Win+Space is the
-        // system input-language hotkey and cycles through installed layouts.
-        let max_attempts = std::cmp::max(2, installed_layouts().len() + 1);
-        for _ in 0..max_attempts {
-            if primary_language(current_layout(fg_thread)) == target_language {
+        // Some windows ignore WM_INPUTLANGCHANGEREQUEST. A single Win+Space tap
+        // is a fallback, but do not cycle repeatedly: with several Chinese
+        // input methods installed each tap changes to another input method and
+        // the target may be many taps away. Direct layout activation above is
+        // the normal path; cycling here would show several visible switches for
+        // one editor transition.
+        for _ in 0..1 {
+            if primary_language(active_layout(fg, fg_thread, windows).1) == target_language {
                 return true;
             }
             if physical_modifier_down() {
@@ -630,7 +700,7 @@ mod app {
             }
             thread::sleep(Duration::from_millis(150));
         }
-        primary_language(current_layout(fg_thread)) == target_language
+        primary_language(active_layout(fg, fg_thread, windows).1) == target_language
     }
 
     fn current_mode_name(fg: Hwnd, fg_thread: u32) -> String {
@@ -639,7 +709,7 @@ mod app {
         if state >= 0 {
             return state_name(state).to_owned();
         }
-        let primary = primary_language(current_layout(fg_thread));
+        let primary = primary_language(active_layout(fg, fg_thread, &windows).1);
         if primary == LANG_ENGLISH {
             "EN".to_owned()
         } else if primary == LANG_CHINESE {
@@ -862,7 +932,7 @@ mod app {
                 "EN"
             } else if current == 0 {
                 "ZH"
-            } else if primary_language(current_layout(fg_thread)) == LANG_CHINESE {
+            } else if primary_language(active_layout(fg, fg_thread, &windows).1) == LANG_CHINESE {
                 "EN"
             } else {
                 "ZH"
@@ -873,16 +943,17 @@ mod app {
         let want_chinese = canonical == "ZH";
 
         if want_chinese {
-            if primary_language(current_layout(fg_thread)) != LANG_CHINESE {
+            if primary_language(active_layout(fg, fg_thread, &windows).1) != LANG_CHINESE {
                 let chinese_layout = find_layout(&layouts, LANG_CHINESE);
                 if chinese_layout.is_null() {
                     return "ERR NO_CHINESE_LAYOUT".to_owned();
                 }
                 windows = target_windows(fg, fg_thread);
                 if !try_switch_layout(fg, fg_thread, &windows, chinese_layout, LANG_CHINESE) {
+                    windows = target_windows(fg, fg_thread);
                     return format!(
                         "ERR LAYOUT_SWITCH_FAILED {}",
-                        format_hkl(current_layout(fg_thread))
+                        format_hkl(active_layout(fg, fg_thread, &windows).1)
                     );
                 }
             }
@@ -895,35 +966,19 @@ mod app {
             return format!("ERR MODE_SWITCH_FAILED {detail}");
         }
 
-        // English target. A separate English keyboard layout is the cleanest
-        // switch when the user has installed one.
-        let english_layout = find_layout(&layouts, LANG_ENGLISH);
-        let before = primary_language(current_layout(fg_thread));
-        if !english_layout.is_null() && before != LANG_ENGLISH {
-            windows = target_windows(fg, fg_thread);
-            if try_switch_layout(fg, fg_thread, &windows, english_layout, LANG_ENGLISH) {
-                return "OK EN".to_owned();
-            }
-        }
-        if primary_language(current_layout(fg_thread)) == LANG_ENGLISH {
+        // English target: stay on the Chinese keyboard layout and toggle the
+        // active Chinese input method into its own English state. Do not switch
+        // to the US keyboard layout; Windows would have to cycle through every
+        // installed input method on systems with several Chinese IMEs.
+        let before = primary_language(active_layout(fg, fg_thread, &windows).1);
+        if before == LANG_ENGLISH {
             return "OK EN".to_owned();
         }
-
-        // Common single-layout setup (for example Microsoft Pinyin only):
-        // turn the Chinese IME's own Chinese mode off.
-        if primary_language(current_layout(fg_thread)) == LANG_CHINESE {
+        if before == LANG_CHINESE {
             windows = target_windows(fg, fg_thread);
             let mut detail = String::new();
             if try_set_chinese_mode(false, fg, fg_thread, &windows, &mut detail) {
                 return "OK EN".to_owned();
-            }
-            // Last resort: if an English layout exists, try it again after the
-            // mode switch failed.
-            if !english_layout.is_null() {
-                windows = target_windows(fg, fg_thread);
-                if try_switch_layout(fg, fg_thread, &windows, english_layout, LANG_ENGLISH) {
-                    return "OK EN".to_owned();
-                }
             }
             return format!("ERR MODE_SWITCH_FAILED {detail}");
         }
@@ -978,8 +1033,11 @@ mod app {
             Ok(value) => value,
             Err(skip) => return skip,
         };
+        let windows = target_windows(fg, fg_thread);
+        let active_hkl = active_layout(fg, fg_thread, &windows).1;
         let mut text = format!(
-            "OK DIAG hkl={} layouts=",
+            "OK DIAG hkl={} top={} layouts=",
+            format_hkl(active_hkl),
             format_hkl(current_layout(fg_thread))
         );
         for (index, hkl) in installed_layouts().iter().enumerate() {
@@ -988,7 +1046,7 @@ mod app {
             }
             text.push_str(&format_hkl(*hkl));
         }
-        for hwnd in target_windows(fg, fg_thread) {
+        for hwnd in windows {
             let mut pid = 0u32;
             unsafe {
                 get_window_thread_process_id(hwnd, &mut pid);

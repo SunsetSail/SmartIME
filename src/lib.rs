@@ -673,6 +673,47 @@ impl SmartIme {
             );
         }
     }
+
+    fn manual_switch(&mut self, desired: Desired) {
+        self.last_failure = None;
+        self.last_skipped = false;
+        self.execute_switch(desired);
+        if self.last_failure.is_some() {
+            return;
+        }
+        if self.last_skipped {
+            host::notify(
+                NotificationLevel::Info,
+                "Smart IME",
+                &tr(
+                    "OpenIDEA 不在前台，未切换输入法。请切回 OpenIDEA 后再试。",
+                    "OpenIDEA is not in the foreground, so the input method was not changed. Switch back to OpenIDEA and try again.",
+                ),
+            );
+            return;
+        }
+        // Keep a manual choice in effect for the current editing context.
+        // Remember what automatic switching would have chosen, but leave
+        // `actual` as the state just applied so the next caret move in the
+        // same context does not immediately undo the user's choice.
+        if let Some(auto) = self.desired_for_current() {
+            self.last_context = Some(auto);
+        }
+        let language = if is_chinese_ui() {
+            desired.chinese_label()
+        } else {
+            desired.english_label()
+        };
+        host::notify(
+            NotificationLevel::Info,
+            "Smart IME",
+            &tr(
+                &format!("已切换到{language}。"),
+                &format!("Switched to {language}."),
+            ),
+        );
+        self.refresh_status();
+    }
 }
 
 impl Plugin for SmartIme {
@@ -721,6 +762,14 @@ impl Plugin for SmartIme {
             }
             "apply-now" => {
                 self.apply_now(ctx);
+                Ok(None)
+            }
+            "switch-en" => {
+                self.manual_switch(Desired::English);
+                Ok(None)
+            }
+            "switch-zh" => {
+                self.manual_switch(Desired::Chinese);
                 Ok(None)
             }
             "status" => Ok(Some(self.summary())),
@@ -1306,5 +1355,43 @@ mod tests {
             .run_command("toggle", &host.invocation(), None)
             .unwrap();
         assert!(!host.timers().contains_key("focus-poll"));
+    }
+
+    #[test]
+    fn manual_switch_commands_apply_immediately_and_keep_the_context() {
+        let (host, calls) = setup();
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "int x = 1;", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH EN"]);
+
+        // Manual switches work regardless of the automatic rule.
+        plugin
+            .run_command("switch-zh", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(*calls.borrow(), ["SWITCH EN", "SWITCH ZH"]);
+        assert_eq!(plugin.actual, Some(Desired::Chinese));
+
+        // A caret move in the same context does not undo the manual choice.
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH EN", "SWITCH ZH"]);
+
+        // The buttons also work while automatic switching is paused.
+        plugin
+            .run_command("toggle", &host.invocation(), None)
+            .unwrap();
+        assert!(plugin.paused);
+        plugin
+            .run_command("switch-en", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(*calls.borrow(), ["SWITCH EN", "SWITCH ZH", "SWITCH EN"]);
+        assert_eq!(plugin.actual, Some(Desired::English));
+        let messages = host.notifications();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.body.contains("Switched to English"))
+        );
     }
 }

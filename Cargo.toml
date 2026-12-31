@@ -1,6 +1,6 @@
 [package]
 name = "smart-ime"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "OpenIDEA plugin that switches the system input method by editor context"
 license-file = "LICENSE"
