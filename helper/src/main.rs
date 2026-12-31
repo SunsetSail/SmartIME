@@ -18,7 +18,8 @@
 //! readback follow the focused child window's thread.
 //!
 //! Commands (one per line or as positional arguments):
-//!   PING | STATUS | DIAG | SWITCH EN|ZH|TOGGLE | SET_HOST <name> | QUIT
+//!   PING | STATUS | DIAG | SET_HOST <name> | QUIT
+//!   SWITCH EN|ZH|TOGGLE [default|shift|control|capslock|ctrlspace]
 //! Option: --host <executable-name-substring> (default: openidea).
 //!
 //! No external crates: only the Windows system DLLs user32, imm32 (loaded at
@@ -63,6 +64,9 @@ mod app {
 
     const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
+    const VK_CAPITAL: i32 = 0x14;
+    const VK_LSHIFT: i32 = 0xA0;
+    const VK_LCONTROL: i32 = 0xA2;
     const VK_MENU: i32 = 0x12;
     const VK_LWIN: i32 = 0x5B;
     const VK_SPACE: u8 = 0x20;
@@ -72,6 +76,36 @@ mod app {
 
     static HOST_FILTER: LazyLock<Mutex<String>> =
         LazyLock::new(|| Mutex::new("openidea".to_owned()));
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SwitchKey {
+        Default,
+        Shift,
+        Control,
+        CapsLock,
+        CtrlSpace,
+    }
+
+    impl SwitchKey {
+        fn parse(value: &str) -> Option<Self> {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "default" => Some(Self::Default),
+                "shift" => Some(Self::Shift),
+                "control" | "ctrl" => Some(Self::Control),
+                "capslock" | "caps" => Some(Self::CapsLock),
+                "ctrlspace" | "ctrl+space" | "controlspace" => Some(Self::CtrlSpace),
+                _ => None,
+            }
+        }
+
+        fn effective(self) -> Self {
+            if self == Self::Default {
+                Self::Shift
+            } else {
+                self
+            }
+        }
+    }
 
     type Hwnd = *mut c_void;
     type Hkl = *mut c_void;
@@ -409,7 +443,7 @@ mod app {
     }
 
     // -1 unknown, 0 English/alphanumeric, 1 Chinese/native.
-    fn read_window_ime_state(hwnd: Hwnd) -> i32 {
+    fn read_window_ime_state(hwnd: Hwnd, iflytek: bool) -> i32 {
         // A non-Chinese keyboard layout (for example the US layout) means
         // English regardless of any stale IME context left on the window.
         // WebView2 can keep an old conversion mode after its layout changes,
@@ -423,6 +457,26 @@ mod app {
             }
         }
         with_thread_attached(hwnd, || unsafe {
+            // iFlytek does not follow the standard IMM32 contract: its
+            // OPENSTATUS is 2 in Chinese mode and 1 in English mode, while
+            // CONVERSIONMODE keeps the NATIVE bit in both modes. Treat the
+            // OPENSTATUS bit 0x2 as Chinese so a real Shift toggle can be read
+            // back correctly.
+            if iflytek {
+                let ime_wnd = imm_get_default_ime_wnd(hwnd);
+                if !ime_wnd.is_null() {
+                    let open = send_message_w(ime_wnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0);
+                    return i32::from((open & 2) != 0);
+                }
+                let himc = imm_get_context(hwnd);
+                if !himc.is_null() {
+                    let open = imm_get_open_status(himc);
+                    imm_release_context(hwnd, himc);
+                    return i32::from((open & 2) != 0);
+                }
+                return -1;
+            }
+
             let himc = imm_get_context(hwnd);
             if !himc.is_null() {
                 let open = imm_get_open_status(himc) != 0;
@@ -464,9 +518,9 @@ mod app {
         })
     }
 
-    fn read_ime_state(windows: &[Hwnd]) -> (i32, Option<Hwnd>) {
+    fn read_ime_state(windows: &[Hwnd], iflytek: bool) -> (i32, Option<Hwnd>) {
         for hwnd in windows {
-            let state = read_window_ime_state(*hwnd);
+            let state = read_window_ime_state(*hwnd, iflytek);
             if state >= 0 {
                 return (state, Some(*hwnd));
             }
@@ -565,43 +619,70 @@ mod app {
 
     fn try_set_chinese_mode(
         chinese: bool,
+        switch_key: SwitchKey,
+        iflytek: bool,
         fg: Hwnd,
         fg_thread: u32,
         windows: &[Hwnd],
         detail: &mut String,
     ) -> bool {
         let desired = i32::from(chinese);
-        let (current, _) = read_ime_state(windows);
+        let (current, _) = read_ime_state(windows, iflytek);
         if current == desired {
             return true;
         }
 
-        // Switching from Chinese to English must stay on the Chinese keyboard
-        // layout. Toggling the IME's own Chinese/English state with Shift keeps
-        // the selected Chinese input method active and avoids cycling through
-        // every installed keyboard layout (including the US layout).
-        if !chinese && try_toggle_with_shift(false, fg, fg_thread, windows, detail) {
+        // Always try the configured Chinese/English shortcut first. This stays
+        // on the Chinese keyboard layout and matches how IMEs (notably
+        // iFlytek) expect their input state to be toggled. Explicit choices use
+        // only that shortcut; the plugin default falls back to IMM control when
+        // an IME does not handle its Shift shortcut.
+        let key = switch_key.effective();
+        if try_toggle_with_key(key, chinese, iflytek, fg, fg_thread, windows, detail) {
             return true;
         }
+        if switch_key != SwitchKey::Default || iflytek || !detail.starts_with("IME mode stayed") {
+            return false;
+        }
 
+        // Plugin default fallback for IMEs that do not honor Shift.
         for hwnd in windows {
             apply_ime_state(*hwnd, chinese);
         }
-        thread::sleep(Duration::from_millis(35));
-        if read_ime_state(windows).0 == desired {
+        let (current, _) = wait_for_mode(windows, iflytek, desired, 300);
+        if current == desired {
             return true;
         }
-
-        // Some IMEs only honor their own Shift shortcut for switching between
-        // Chinese and English within the same Chinese keyboard layout.
-        if chinese && try_toggle_with_shift(true, fg, fg_thread, windows, detail) {
-            return true;
-        }
+        *detail = format!("IME mode stayed {}", state_name(current));
         false
     }
 
-    fn try_toggle_with_shift(
+    fn wait_for_mode(
+        windows: &[Hwnd],
+        iflytek: bool,
+        desired: i32,
+        timeout_ms: u64,
+    ) -> (i32, Option<Hwnd>) {
+        let mut last = read_ime_state(windows, iflytek);
+        if last.0 == desired {
+            return last;
+        }
+        let mut waited = 0u64;
+        while waited < timeout_ms {
+            thread::sleep(Duration::from_millis(15));
+            waited += 15;
+            last = read_ime_state(windows, iflytek);
+            if last.0 == desired {
+                return last;
+            }
+        }
+        last
+    }
+
+    fn try_toggle_with_key(
+        key: SwitchKey,
         chinese: bool,
+        iflytek: bool,
         fg: Hwnd,
         fg_thread: u32,
         windows: &[Hwnd],
@@ -624,9 +705,32 @@ mod app {
                 return false;
             }
         }
-        tap_key(VK_SHIFT as u8, 0x2A, false);
-        thread::sleep(Duration::from_millis(70));
-        let (current, _) = read_ime_state(windows);
+        match key {
+            SwitchKey::Shift | SwitchKey::Default => {
+                // Use the left-specific virtual key. iFlytek records focus on
+                // the physical Shift key and ignores the generic VK_SHIFT
+                // injected through keybd_event.
+                tap_key(VK_LSHIFT as u8, 0x2A, false);
+            }
+            SwitchKey::Control => {
+                tap_key(VK_LCONTROL as u8, 0x1D, false);
+            }
+            SwitchKey::CapsLock => {
+                tap_key(VK_CAPITAL as u8, 0x3A, false);
+            }
+            SwitchKey::CtrlSpace => {
+                unsafe {
+                    keybd_event(VK_LCONTROL as u8, 0x1D, 0, 0);
+                }
+                thread::sleep(Duration::from_millis(18));
+                tap_key(VK_SPACE, 0x39, false);
+                thread::sleep(Duration::from_millis(18));
+                unsafe {
+                    keybd_event(VK_LCONTROL as u8, 0x1D, KEYEVENTF_KEYUP, 0);
+                }
+            }
+        }
+        let (current, _) = wait_for_mode(windows, iflytek, desired, 600);
         if current == desired {
             return true;
         }
@@ -705,7 +809,8 @@ mod app {
 
     fn current_mode_name(fg: Hwnd, fg_thread: u32) -> String {
         let windows = target_windows(fg, fg_thread);
-        let (state, _) = read_ime_state(&windows);
+        let iflytek = is_iflytek_active();
+        let (state, _) = read_ime_state(&windows, iflytek);
         if state >= 0 {
             return state_name(state).to_owned();
         }
@@ -735,6 +840,7 @@ mod app {
     // "Commit message" / "提交消息", while code editors carry cm-content.
     // Only the classification leaves the helper; names are never logged.
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
     #[repr(C)]
     struct Guid {
         data1: u32,
@@ -755,6 +861,49 @@ mod app {
         data3: 0x452a,
         data4: [0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee],
     };
+
+    // Text Services Framework: the active keyboard input profile tells us
+    // whether a third-party IME with non-standard IMM semantics (iFlytek) is
+    // the one currently receiving text from the foreground window.
+    const CLSID_TF_INPUT_PROCESSOR_PROFILES: Guid = Guid {
+        data1: 0x33c5_3a50,
+        data2: 0xf456,
+        data3: 0x4884,
+        data4: [0xb0, 0x49, 0x85, 0xfd, 0x64, 0x3e, 0xcf, 0xed],
+    };
+    const IID_ITF_INPUT_PROCESSOR_PROFILE_MGR: Guid = Guid {
+        data1: 0x71c6_e74c,
+        data2: 0x0f28,
+        data3: 0x11d8,
+        data4: [0xa8, 0x2a, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c],
+    };
+    const GUID_TFCAT_TIP_KEYBOARD: Guid = Guid {
+        data1: 0x3474_5c63,
+        data2: 0xb2f0,
+        data3: 0x4784,
+        data4: [0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31],
+    };
+    const CLSID_IFLYTEK: Guid = Guid {
+        data1: 0xb722_b5d7,
+        data2: 0x0c4c,
+        data3: 0x4933,
+        data4: [0xa7, 0xb9, 0xdf, 0x8c, 0x91, 0xf2, 0xc6, 0x43],
+    };
+
+    #[repr(C)]
+    struct TfInputProcessorProfile {
+        dw_profile_type: u32,
+        langid: u16,
+        clsid: Guid,
+        guid_profile: Guid,
+        catid: Guid,
+        hkl_substitute: *mut c_void,
+        dw_caps: u32,
+        hkl: *mut c_void,
+        dw_flags: u32,
+    }
+
+    const TSF_GET_ACTIVE_PROFILE_SLOT: usize = 10;
 
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const CLSCTX_INPROC_SERVER: u32 = 0x1;
@@ -811,6 +960,46 @@ mod app {
             unsafe { com_slot(object, COM_RELEASE_SLOT) };
         unsafe {
             release(object);
+        }
+    }
+
+    fn is_iflytek_active() -> bool {
+        let Ok(ole) = ole32() else {
+            return false;
+        };
+        unsafe {
+            let init = (ole.co_initialize_ex)(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            // RPC_E_CHANGED_MODE means COM is already initialized for this
+            // thread with a different apartment model; the call can still work.
+            if init < 0 && init as u32 != 0x8001_0106 {
+                return false;
+            }
+            let mut manager: *mut c_void = std::ptr::null_mut();
+            let created = (ole.co_create_instance)(
+                &CLSID_TF_INPUT_PROCESSOR_PROFILES,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITF_INPUT_PROCESSOR_PROFILE_MGR,
+                &mut manager,
+            );
+            let mut iflytek = false;
+            if created >= 0 && !manager.is_null() {
+                let get_active: unsafe extern "system" fn(
+                    *mut c_void,
+                    *const Guid,
+                    *mut TfInputProcessorProfile,
+                ) -> i32 = com_slot(manager, TSF_GET_ACTIVE_PROFILE_SLOT);
+                let mut profile: TfInputProcessorProfile = std::mem::zeroed();
+                let found = get_active(manager, &GUID_TFCAT_TIP_KEYBOARD, &mut profile);
+                if found >= 0 {
+                    iflytek = profile.clsid == CLSID_IFLYTEK;
+                }
+                com_release(manager);
+            }
+            if init >= 0 {
+                (ole.co_uninitialize)();
+            }
+            iflytek
         }
     }
 
@@ -912,7 +1101,16 @@ mod app {
     }
 
     fn switch_to(target: &str) -> String {
-        let mode = target.trim().to_uppercase();
+        let mut parts = target.split_whitespace();
+        let mode = parts.next().unwrap_or_default().to_uppercase();
+        let key_text = parts.next().unwrap_or("default");
+        if parts.next().is_some() {
+            return format!("ERR BAD_ARGS {target}");
+        }
+        let switch_key = match SwitchKey::parse(key_text) {
+            Some(key) => key,
+            None => return format!("ERR UNKNOWN_SWITCH_KEY {key_text}"),
+        };
         let mut canonical = match mode.as_str() {
             "EN" | "ENGLISH" | "EN-US" => "EN",
             "ZH" | "CN" | "CHINESE" | "ZH-CN" => "ZH",
@@ -924,10 +1122,11 @@ mod app {
             Ok(value) => value,
             Err(skip) => return skip,
         };
+        let iflytek = is_iflytek_active();
 
         let mut windows = target_windows(fg, fg_thread);
         if canonical == "TOGGLE" {
-            let (current, _) = read_ime_state(&windows);
+            let (current, _) = read_ime_state(&windows, iflytek);
             canonical = if current == 1 {
                 "EN"
             } else if current == 0 {
@@ -960,7 +1159,15 @@ mod app {
             thread::sleep(Duration::from_millis(20));
             windows = target_windows(fg, fg_thread);
             let mut detail = String::new();
-            if try_set_chinese_mode(true, fg, fg_thread, &windows, &mut detail) {
+            if try_set_chinese_mode(
+                true,
+                switch_key,
+                iflytek,
+                fg,
+                fg_thread,
+                &windows,
+                &mut detail,
+            ) {
                 return "OK ZH".to_owned();
             }
             return format!("ERR MODE_SWITCH_FAILED {detail}");
@@ -977,7 +1184,15 @@ mod app {
         if before == LANG_CHINESE {
             windows = target_windows(fg, fg_thread);
             let mut detail = String::new();
-            if try_set_chinese_mode(false, fg, fg_thread, &windows, &mut detail) {
+            if try_set_chinese_mode(
+                false,
+                switch_key,
+                iflytek,
+                fg,
+                fg_thread,
+                &windows,
+                &mut detail,
+            ) {
                 return "OK EN".to_owned();
             }
             return format!("ERR MODE_SWITCH_FAILED {detail}");
@@ -991,7 +1206,15 @@ mod app {
             if try_switch_layout(fg, fg_thread, &windows, chinese_layout, LANG_CHINESE) {
                 windows = target_windows(fg, fg_thread);
                 let mut detail = String::new();
-                if try_set_chinese_mode(false, fg, fg_thread, &windows, &mut detail) {
+                if try_set_chinese_mode(
+                    false,
+                    switch_key,
+                    iflytek,
+                    fg,
+                    fg_thread,
+                    &windows,
+                    &mut detail,
+                ) {
                     return "OK EN".to_owned();
                 }
             }
@@ -1035,6 +1258,7 @@ mod app {
         };
         let windows = target_windows(fg, fg_thread);
         let active_hkl = active_layout(fg, fg_thread, &windows).1;
+        let iflytek = is_iflytek_active();
         let mut text = format!(
             "OK DIAG hkl={} top={} layouts=",
             format_hkl(active_hkl),
@@ -1051,7 +1275,7 @@ mod app {
             unsafe {
                 get_window_thread_process_id(hwnd, &mut pid);
             }
-            let state = read_window_ime_state(hwnd);
+            let state = read_window_ime_state(hwnd, iflytek);
             let raw = raw_window_state(hwnd);
             text.push_str(&format!(
                 " | {}:{}:pid{}:state={}:raw={}",

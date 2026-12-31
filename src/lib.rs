@@ -45,11 +45,44 @@ impl Desired {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SwitchKey {
+    #[default]
+    Default,
+    Shift,
+    Control,
+    CapsLock,
+    CtrlSpace,
+}
+
+impl SwitchKey {
+    fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "shift" => Self::Shift,
+            "control" | "ctrl" => Self::Control,
+            "capslock" | "caps" => Self::CapsLock,
+            "ctrlspace" | "ctrl+space" | "controlspace" => Self::CtrlSpace,
+            _ => Self::Default,
+        }
+    }
+
+    fn helper_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Shift => Some("shift"),
+            Self::Control => Some("control"),
+            Self::CapsLock => Some("capslock"),
+            Self::CtrlSpace => Some("ctrlspace"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Config {
     enabled: bool,
     string_chinese: bool,
     respect_vim: bool,
+    switch_key: SwitchKey,
 }
 
 impl Default for Config {
@@ -58,6 +91,7 @@ impl Default for Config {
             enabled: true,
             string_chinese: false,
             respect_vim: true,
+            switch_key: SwitchKey::Default,
         }
     }
 }
@@ -73,6 +107,9 @@ impl Config {
         }
         if let Some(value) = host::setting_bool("respectVimMode") {
             cfg.respect_vim = value;
+        }
+        if let Some(value) = host::setting_string("switchKey") {
+            cfg.switch_key = SwitchKey::from_setting(&value);
         }
         cfg
     }
@@ -196,7 +233,10 @@ impl SmartIme {
     }
 
     fn execute_switch(&mut self, desired: Desired) {
-        let args = vec!["SWITCH".to_owned(), desired.helper_mode().to_owned()];
+        let mut args = vec!["SWITCH".to_owned(), desired.helper_mode().to_owned()];
+        if let Some(key) = self.cfg.switch_key.helper_arg() {
+            args.push(key.to_owned());
+        }
         let outcome = host::run_process("smart-ime-helper", &args, None);
         self.last_skipped = false;
         match outcome {
@@ -1393,5 +1433,20 @@ mod tests {
                 .iter()
                 .any(|message| message.body.contains("Switched to English"))
         );
+    }
+
+    #[test]
+    fn switch_key_setting_is_forwarded_to_the_helper() {
+        let (host, calls) = setup();
+        host.set_setting("switchKey", "\"control\"");
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        host.open_editor("/project/A.cs", "csharp", "int x = 1;", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH EN control"]);
+
+        host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH EN control", "SWITCH ZH control"]);
     }
 }

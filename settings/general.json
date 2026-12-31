@@ -7,6 +7,42 @@
       "group": "Automatic Switching",
       "default": true
     },
+    "switchKey": {
+      "type": "string",
+      "title": "Chinese/English Switching Method",
+      "description": "Choose how the helper switches between Chinese and English. Plugin default tries Shift first and falls back to input-method mode control; the other choices always send the selected shortcut.",
+      "group": "Automatic Switching",
+      "enum": ["default", "shift", "control", "capslock", "ctrlspace"],
+      "presentation": "select",
+      "default": "default",
+      "enumOptions": [
+        {
+          "value": "default",
+          "label": "Plugin default",
+          "description": "Try Shift first, then fall back to input-method mode control."
+        },
+        {
+          "value": "shift",
+          "label": "Shift",
+          "description": "Send Shift for every Chinese/English switch."
+        },
+        {
+          "value": "control",
+          "label": "Control",
+          "description": "Send the Control key for every switch."
+        },
+        {
+          "value": "capslock",
+          "label": "CapsLock",
+          "description": "Send CapsLock for every switch."
+        },
+        {
+          "value": "ctrlspace",
+          "label": "Ctrl+Space",
+          "description": "Send Ctrl+Space for every switch."
+        }
+      ]
+    },
     "stringLanguage": {
       "type": "string",
       "title": "Inside Strings, Switch To",
