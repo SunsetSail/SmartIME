@@ -75,6 +75,10 @@ impl SwitchKey {
             Self::CtrlSpace => Some("ctrlspace"),
         }
     }
+
+    fn uses_shift(self) -> bool {
+        matches!(self, Self::Default | Self::Shift)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,6 +164,12 @@ fn tr(chinese: &str, english: &str) -> String {
 
 const FOCUS_POLL_TIMER: &str = "focus-poll";
 const FOCUS_POLL_MS: u32 = 300;
+const SWITCH_COOLDOWN_TIMER: &str = "shift-switch-cooldown";
+/// OpenIDEA recognizes a double-Shift Search Everywhere gesture when each
+/// press/release step is within 300ms. After an automatic Shift switch, wait
+/// longer than that before sending another one; rapid context changes in
+/// between are coalesced into the final target instead of sending extra taps.
+const SHIFT_COOLDOWN_MS: u32 = 400;
 
 #[derive(Default)]
 pub struct SmartIme {
@@ -186,6 +196,10 @@ pub struct SmartIme {
     /// Persistent helper child used for cheap focus checks.
     focus_child: Option<host::Child>,
     focus_child_buffer: String,
+    /// True while a Shift-based automatic switch is cooling down.
+    switch_cooldown_armed: bool,
+    /// Final target requested by rapid caret moves during the cooldown.
+    pending_switch: Option<Desired>,
     #[cfg(test)]
     test_focus_response: Option<String>,
 }
@@ -196,10 +210,59 @@ impl SmartIme {
     }
 
     fn reload_settings(&mut self) {
+        self.clear_switch_cooldown();
         self.cfg = Config::load();
         self.last_context = None;
         self.last_failure = None;
         self.last_skipped = false;
+    }
+
+    fn clear_switch_cooldown(&mut self) {
+        self.pending_switch = None;
+        if self.switch_cooldown_armed {
+            host::cancel_schedule(SWITCH_COOLDOWN_TIMER);
+            self.switch_cooldown_armed = false;
+        }
+    }
+
+    /// Start the cooldown after a switch that may have tapped Shift. The
+    /// cooldown is measured from helper completion, which is after the key was
+    /// released, so the next automatic Shift is safely beyond OpenIDEA's
+    /// double-tap step window.
+    fn arm_switch_cooldown(&mut self) {
+        if !self.cfg.switch_key.uses_shift() || self.last_skipped {
+            return;
+        }
+        if self.switch_cooldown_armed {
+            host::cancel_schedule(SWITCH_COOLDOWN_TIMER);
+        }
+        if host::schedule(SWITCH_COOLDOWN_TIMER, SHIFT_COOLDOWN_MS).is_ok() {
+            self.switch_cooldown_armed = true;
+        }
+    }
+
+    /// Coalescable automatic switch used for caret movement. While a Shift
+    /// cooldown is active we only remember the latest target; the timer then
+    /// applies it once (or skips it when the caret moved back to the current
+    /// mode), preventing two synthetic Shift taps from opening Search
+    /// Everywhere.
+    fn request_auto_switch(&mut self, desired: Desired) {
+        if self.cfg.switch_key.uses_shift() && self.switch_cooldown_armed {
+            self.pending_switch = Some(desired);
+            return;
+        }
+        self.pending_switch = None;
+        self.execute_switch(desired);
+        self.arm_switch_cooldown();
+    }
+
+    /// Immediate switch for explicit commands, focus changes and non-caret
+    /// events; it still starts the cooldown so a following automatic caret
+    /// switch cannot pair with this one.
+    fn apply_switch_now(&mut self, desired: Desired) {
+        self.pending_switch = None;
+        self.execute_switch(desired);
+        self.arm_switch_cooldown();
     }
 
     fn desired_for_current(&self) -> Option<Desired> {
@@ -425,7 +488,7 @@ impl SmartIme {
                     self.commit_focused = true;
                     self.last_skipped = false;
                     self.last_context = Some(Desired::Chinese);
-                    self.execute_switch(Desired::Chinese);
+                    self.apply_switch_now(Desired::Chinese);
                     self.refresh_status();
                 }
                 true
@@ -436,9 +499,10 @@ impl SmartIme {
                 if was_commit {
                     self.last_skipped = false;
                     if ctx.editor().is_some() {
-                        self.evaluate(ctx, false);
+                        self.evaluate(ctx, false, false);
                     } else {
                         self.last_context = None;
+                        self.pending_switch = None;
                         self.refresh_status();
                     }
                 }
@@ -462,9 +526,10 @@ impl SmartIme {
         }
     }
 
-    fn evaluate(&mut self, ctx: &Invocation, force: bool) {
+    fn evaluate(&mut self, ctx: &Invocation, force: bool, coalesce: bool) {
         if !self.effective_enabled() {
             self.stop_focus_poll();
+            self.pending_switch = None;
             self.refresh_status();
             return;
         }
@@ -472,6 +537,7 @@ impl SmartIme {
         let Some(editor) = ctx.editor() else {
             self.scene = None;
             self.last_context = None;
+            self.pending_switch = None;
             self.refresh_status();
             return;
         };
@@ -484,6 +550,7 @@ impl SmartIme {
                 );
                 self.scene = None;
                 self.last_context = None;
+                self.pending_switch = None;
                 self.refresh_status();
                 return;
             }
@@ -497,6 +564,7 @@ impl SmartIme {
         self.scene = context::classify(&editor.language(), &editor.path(), &document.text, caret);
         let Some(desired) = self.desired_for_current() else {
             self.last_context = None;
+            self.pending_switch = None;
             self.refresh_status();
             return;
         };
@@ -505,7 +573,11 @@ impl SmartIme {
         // caret movement inside the same comment would retry a broken action.
         self.last_context = Some(desired);
         if should_switch {
-            self.execute_switch(desired);
+            if coalesce {
+                self.request_auto_switch(desired);
+            } else {
+                self.apply_switch_now(desired);
+            }
         }
         self.refresh_status();
     }
@@ -635,9 +707,10 @@ impl SmartIme {
         if self.paused {
             self.commit_focused = false;
             self.stop_focus_poll();
+            self.clear_switch_cooldown();
             self.refresh_status();
         } else {
-            self.evaluate(ctx, true);
+            self.evaluate(ctx, true, false);
         }
         host::notify(
             NotificationLevel::Info,
@@ -670,7 +743,7 @@ impl SmartIme {
         self.last_context = None;
         self.last_failure = None;
         self.last_skipped = false;
-        self.evaluate(ctx, true);
+        self.evaluate(ctx, true, false);
         if self.last_failure.is_some() {
             // execute_switch already showed a warning for this failure.
         } else if self.last_skipped {
@@ -717,7 +790,7 @@ impl SmartIme {
     fn manual_switch(&mut self, desired: Desired) {
         self.last_failure = None;
         self.last_skipped = false;
-        self.execute_switch(desired);
+        self.apply_switch_now(desired);
         if self.last_failure.is_some() {
             return;
         }
@@ -783,6 +856,7 @@ impl Plugin for SmartIme {
 
     fn deactivate(&mut self) {
         self.stop_focus_poll();
+        self.clear_switch_cooldown();
         if let Some(child) = self.focus_child.take() {
             let _ = child.kill();
         }
@@ -828,8 +902,19 @@ impl Plugin for SmartIme {
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        let cooldown_tick = events
+            .iter()
+            .any(|event| matches!(event, Event::Timer(id) if id == SWITCH_COOLDOWN_TIMER));
+        if cooldown_tick {
+            // The cooldown has elapsed. Clear the flag before evaluating this
+            // batch so a caret/focus event arriving with the timer can switch
+            // immediately and arm a fresh cooldown; the old pending target is
+            // then either replaced by that evaluation or flushed below.
+            self.switch_cooldown_armed = false;
+        }
         let mut need_evaluate = false;
         let mut force = false;
+        let mut coalesce = false;
         let mut poll_tick = false;
         for event in events {
             match event {
@@ -844,15 +929,18 @@ impl Plugin for SmartIme {
                     self.last_context = None;
                     need_evaluate = true;
                     force = true;
+                    coalesce = false;
                 }
                 Event::Other { kind, data } => match kind.as_str() {
                     "caret-moved" => {
                         need_evaluate = true;
+                        coalesce = true;
                     }
                     "settings-changed" => {
                         self.reload_settings();
                         need_evaluate = true;
                         force = true;
+                        coalesce = false;
                     }
                     "input-method-changed" => {
                         if let Ok(change) = serde_json::from_str::<InputMethodChangedEvent>(data) {
@@ -875,6 +963,7 @@ impl Plugin for SmartIme {
                         {
                             self.vim_non_insert = !vim_is_insert(&change.mode);
                             need_evaluate = true;
+                            coalesce = false;
                         }
                     }
                     _ => {}
@@ -883,7 +972,7 @@ impl Plugin for SmartIme {
             }
         }
         if need_evaluate {
-            self.evaluate(ctx, force);
+            self.evaluate(ctx, force, coalesce);
         } else if !poll_tick {
             self.refresh_status();
         }
@@ -900,6 +989,29 @@ impl Plugin for SmartIme {
             self.ensure_focus_poll();
         } else {
             self.stop_focus_poll();
+        }
+        if cooldown_tick {
+            if self.effective_enabled() {
+                if self.pending_switch.take().is_some() {
+                    let current = if self.commit_focused {
+                        Some(Desired::Chinese)
+                    } else {
+                        self.desired_for_current()
+                    };
+                    match current {
+                        Some(current) => {
+                            self.last_context = Some(current);
+                            if self.actual != Some(current) {
+                                self.apply_switch_now(current);
+                            }
+                        }
+                        None => self.last_context = None,
+                    }
+                }
+            } else {
+                self.pending_switch = None;
+            }
+            self.refresh_status();
         }
     }
 }
@@ -938,6 +1050,13 @@ mod tests {
 
     fn activate(plugin: &mut SmartIme, host: &MockHost) {
         plugin.activate(&host.context("smartime.openidea")).unwrap();
+    }
+
+    fn fire_switch_cooldown(host: &MockHost, plugin: &mut SmartIme) {
+        let timer = host
+            .fire_timer(SWITCH_COOLDOWN_TIMER)
+            .expect("switch cooldown timer");
+        plugin.handle_events(&[timer], &host.invocation());
     }
 
     fn icon_active(host: &MockHost) -> bool {
@@ -1010,6 +1129,8 @@ mod tests {
         assert_eq!(*calls.borrow(), ["SWITCH ZH"]);
         assert_eq!(plugin.actual, Some(Desired::Chinese));
         assert!(icon_active(&host));
+        // Let the Shift cooldown expire as it would after a normal pause.
+        fire_switch_cooldown(&host, &mut plugin);
 
         host.open_editor(
             "/project/A.cs",
@@ -1066,6 +1187,7 @@ mod tests {
         // Same comment context: do not fight the user's manual switch.
         plugin.handle_events(&[caret_event()], &host.invocation());
         assert_eq!(calls.borrow().len(), 1);
+        fire_switch_cooldown(&host, &mut plugin);
 
         // Leaving the comment and coming back triggers the automatic switch again.
         host.open_editor(
@@ -1075,6 +1197,7 @@ mod tests {
             &[(1, 3, 1, 3)],
         );
         plugin.handle_events(&[caret_event()], &host.invocation());
+        fire_switch_cooldown(&host, &mut plugin);
         host.open_editor(
             "/project/A.cs",
             "csharp",
@@ -1108,6 +1231,7 @@ mod tests {
         plugin.handle_events(&[caret_event()], &host.invocation());
         // Comment is also Chinese, so the desired language did not change.
         assert_eq!(calls.borrow().len(), 1);
+        fire_switch_cooldown(&host, &mut plugin);
         host.open_editor(
             "/project/a.py",
             "python",
@@ -1448,5 +1572,131 @@ mod tests {
         host.open_editor("/project/A.cs", "csharp", "// 注释", &[(0, 3, 0, 3)]);
         plugin.handle_events(&[caret_event()], &host.invocation());
         assert_eq!(*calls.borrow(), ["SWITCH EN control", "SWITCH ZH control"]);
+    }
+
+    #[test]
+    fn shift_cooldown_coalesces_rapid_round_trip_caret_moves() {
+        let (host, calls) = setup();
+        host.set_setting("switchKey", "\"shift\"");
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        let text = "// 注释\nint x = 1;\n";
+        host.open_editor("/project/A.cs", "csharp", text, &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift"]);
+        assert!(plugin.switch_cooldown_armed);
+        assert_eq!(
+            host.timers().get(SWITCH_COOLDOWN_TIMER),
+            Some(&SHIFT_COOLDOWN_MS)
+        );
+
+        // Moving to code and back within the cooldown sends no extra Shift.
+        host.open_editor("/project/A.cs", "csharp", text, &[(1, 3, 1, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift"]);
+        assert_eq!(plugin.pending_switch, Some(Desired::English));
+        assert_eq!(plugin.actual, Some(Desired::Chinese));
+
+        host.open_editor("/project/A.cs", "csharp", text, &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift"]);
+        assert_eq!(plugin.pending_switch, Some(Desired::Chinese));
+
+        // The final position is the comment again: it already matches the
+        // actual mode, so the timer expires without calling the helper.
+        fire_switch_cooldown(&host, &mut plugin);
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift"]);
+        assert_eq!(plugin.actual, Some(Desired::Chinese));
+        assert_eq!(plugin.pending_switch, None);
+        assert!(!plugin.switch_cooldown_armed);
+        assert!(!host.timers().contains_key(SWITCH_COOLDOWN_TIMER));
+    }
+
+    #[test]
+    fn shift_cooldown_applies_only_the_final_target_once() {
+        let (host, calls) = setup();
+        host.set_setting("switchKey", "\"shift\"");
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        let text = "// 注释\nint x = 1;\n";
+        host.open_editor("/project/A.cs", "csharp", text, &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift"]);
+
+        // Move code -> comment -> code during the cooldown. Only the last
+        // target (English) is applied when the cooldown expires.
+        for caret in [(1, 3), (0, 3), (1, 3)] {
+            host.open_editor(
+                "/project/A.cs",
+                "csharp",
+                text,
+                &[(caret.0, caret.1, caret.0, caret.1)],
+            );
+            plugin.handle_events(&[caret_event()], &host.invocation());
+        }
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift"]);
+        assert_eq!(plugin.pending_switch, Some(Desired::English));
+
+        fire_switch_cooldown(&host, &mut plugin);
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift", "SWITCH EN shift"]);
+        assert_eq!(plugin.actual, Some(Desired::English));
+        assert_eq!(plugin.pending_switch, None);
+        assert!(plugin.switch_cooldown_armed);
+        assert_eq!(
+            host.timers().get(SWITCH_COOLDOWN_TIMER),
+            Some(&SHIFT_COOLDOWN_MS)
+        );
+
+        // Nothing else was requested during the new cooldown.
+        fire_switch_cooldown(&host, &mut plugin);
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift", "SWITCH EN shift"]);
+        assert!(!plugin.switch_cooldown_armed);
+    }
+
+    #[test]
+    fn non_shift_switch_modes_do_not_arm_shift_cooldown() {
+        let (host, calls) = setup();
+        host.set_setting("switchKey", "\"control\"");
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        let text = "// 注释\nint x = 1;\n";
+        host.open_editor("/project/A.cs", "csharp", text, &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH control"]);
+        assert!(!plugin.switch_cooldown_armed);
+        assert!(!host.timers().contains_key(SWITCH_COOLDOWN_TIMER));
+
+        host.open_editor("/project/A.cs", "csharp", text, &[(1, 3, 1, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH control", "SWITCH EN control"]);
+        assert!(!host.timers().contains_key(SWITCH_COOLDOWN_TIMER));
+    }
+
+    #[test]
+    fn cooldown_timer_arriving_with_a_caret_event_switches_once_and_rearms() {
+        let (host, calls) = setup();
+        host.set_setting("switchKey", "\"shift\"");
+        let mut plugin = SmartIme::default();
+        activate(&mut plugin, &host);
+        let text = "// 注释\nint x = 1;\n";
+        host.open_editor("/project/A.cs", "csharp", text, &[(0, 3, 0, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift"]);
+
+        // The caret moved to code while the cooldown was running. Deliver the
+        // cooldown timer and that caret event in the same batch: the latest
+        // target is applied once and a fresh cooldown is armed.
+        host.open_editor("/project/A.cs", "csharp", text, &[(1, 3, 1, 3)]);
+        plugin.handle_events(&[caret_event()], &host.invocation());
+        assert_eq!(plugin.pending_switch, Some(Desired::English));
+        let timer = host.fire_timer(SWITCH_COOLDOWN_TIMER).unwrap();
+        plugin.handle_events(&[timer, caret_event()], &host.invocation());
+        assert_eq!(*calls.borrow(), ["SWITCH ZH shift", "SWITCH EN shift"]);
+        assert_eq!(plugin.pending_switch, None);
+        assert!(plugin.switch_cooldown_armed);
+        assert_eq!(
+            host.timers().get(SWITCH_COOLDOWN_TIMER),
+            Some(&SHIFT_COOLDOWN_MS)
+        );
     }
 }

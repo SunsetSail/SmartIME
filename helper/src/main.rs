@@ -107,6 +107,27 @@ mod app {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ActiveIme {
+        Other,
+        IFlytek,
+        MicrosoftPinyin,
+        Sogou,
+        WeType,
+    }
+
+    impl ActiveIme {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Other => "other",
+                Self::IFlytek => "iflytek",
+                Self::MicrosoftPinyin => "mspinyin",
+                Self::Sogou => "sogou",
+                Self::WeType => "wetype",
+            }
+        }
+    }
+
     type Hwnd = *mut c_void;
     type Hkl = *mut c_void;
     type Himc = *mut c_void;
@@ -150,6 +171,23 @@ mod app {
         fn post_message_w(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
         #[link_name = "GetClassNameW"]
         fn get_class_name_w(hwnd: Hwnd, class_name: *mut u16, max_count: i32) -> i32;
+        #[link_name = "GetWindowTextW"]
+        fn get_window_text_w(hwnd: Hwnd, title: *mut u16, max_count: i32) -> i32;
+        #[link_name = "IsWindowVisible"]
+        fn is_window_visible(hwnd: Hwnd) -> i32;
+        #[link_name = "EnumWindows"]
+        fn enum_windows(
+            callback: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        #[link_name = "EnumChildWindows"]
+        fn enum_child_windows(
+            parent: Hwnd,
+            callback: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        #[link_name = "SetFocus"]
+        fn set_focus(hwnd: Hwnd) -> Hwnd;
         #[link_name = "GetAsyncKeyState"]
         fn get_async_key_state(vk: i32) -> i16;
         #[link_name = "keybd_event"]
@@ -283,6 +321,147 @@ mod app {
         }
     }
 
+    fn window_title(hwnd: Hwnd) -> String {
+        let mut buffer = [0u16; 512];
+        let n = unsafe { get_window_text_w(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+        if n > 0 {
+            String::from_utf16_lossy(&buffer[..n as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    fn is_settings_window(hwnd: Hwnd) -> bool {
+        let title = window_title(hwnd).trim().to_lowercase();
+        title == "settings"
+            || title.starts_with("settings ")
+            || title.starts_with("settings-")
+            || title.starts_with("设置")
+    }
+
+    struct MainWindowSearch {
+        pid: u32,
+        skip: Hwnd,
+        found: Hwnd,
+    }
+
+    unsafe extern "system" fn find_main_window(hwnd: Hwnd, lparam: isize) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut MainWindowSearch) };
+        if hwnd == search.skip || unsafe { is_window_visible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            get_window_thread_process_id(hwnd, &mut pid);
+        }
+        if pid != search.pid || is_settings_window(hwnd) {
+            return 1;
+        }
+        if !window_class(hwnd).to_lowercase().contains("tauri") {
+            return 1;
+        }
+        search.found = hwnd;
+        0
+    }
+
+    /// The Settings window is a separate Tauri window. Switching its IME context
+    /// does not change the project editor, so resolve the most recently active
+    /// main window of the same OpenIDEA process when Settings is in front.
+    fn resolve_target_window(fg: Hwnd, fg_thread: u32) -> (Hwnd, u32) {
+        if !is_settings_window(fg) {
+            return (fg, fg_thread);
+        }
+        let mut pid = 0u32;
+        unsafe {
+            get_window_thread_process_id(fg, &mut pid);
+        }
+        if pid == 0 {
+            return (fg, fg_thread);
+        }
+        let mut search = MainWindowSearch {
+            pid,
+            skip: fg,
+            found: std::ptr::null_mut(),
+        };
+        unsafe {
+            enum_windows(
+                Some(find_main_window),
+                &mut search as *mut MainWindowSearch as isize,
+            );
+        }
+        if search.found.is_null() {
+            return (fg, fg_thread);
+        }
+        let thread = window_thread(search.found);
+        (search.found, if thread != 0 { thread } else { fg_thread })
+    }
+
+    struct FocusRestore {
+        thread_id: u32,
+        previous: Hwnd,
+        attached: bool,
+    }
+
+    impl Drop for FocusRestore {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.previous.is_null() {
+                    set_focus(self.previous);
+                }
+                if self.attached {
+                    attach_thread_input(get_current_thread_id(), self.thread_id, 0);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Redirect keyboard focus to the project WebView while Settings stays the
+    /// foreground window. Both Tauri windows share the WebView2 process/thread,
+    /// so shortcuts can be delivered to the project editor without activating
+    /// (and visibly hiding/reopening) the Settings window.
+    fn focus_project_webview(target_child: Hwnd, foreground: Hwnd) -> Option<FocusRestore> {
+        let thread_id = window_thread(target_child);
+        if thread_id == 0 || target_child.is_null() {
+            return None;
+        }
+        let previous = target_windows_background(foreground)
+            .into_iter()
+            .next()
+            .unwrap_or(foreground);
+        let current = unsafe { get_current_thread_id() };
+        let attached = if thread_id != current {
+            (unsafe { attach_thread_input(current, thread_id, 1) }) != 0
+        } else {
+            false
+        };
+        unsafe {
+            set_focus(target_child);
+        }
+        if (unsafe { get_focus() }) != target_child {
+            if attached {
+                unsafe {
+                    attach_thread_input(current, thread_id, 0);
+                }
+            }
+            return None;
+        }
+        Some(FocusRestore {
+            thread_id,
+            previous,
+            attached,
+        })
+    }
+
+    fn foreground_matches_target(fg: Hwnd) -> bool {
+        match ensure_host_foreground() {
+            Ok((foreground, foreground_thread)) => {
+                resolve_target_window(foreground, foreground_thread).0 == fg
+            }
+            Err(_) => false,
+        }
+    }
+
     fn valid_host_filter(value: &str) -> bool {
         if value.is_empty() || value == "*" || value.len() > 64 {
             return false;
@@ -353,6 +532,53 @@ mod app {
         }
         add_unique(&mut list, fg);
         list
+    }
+
+    struct WebviewChildSearch {
+        list: Vec<Hwnd>,
+    }
+
+    unsafe extern "system" fn find_webview_child(hwnd: Hwnd, lparam: isize) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut WebviewChildSearch) };
+        if unsafe { is_window_visible(hwnd) } == 0 {
+            return 1;
+        }
+        if window_class(hwnd)
+            .to_lowercase()
+            .contains("chrome_widgetwin_1")
+        {
+            search.list.push(hwnd);
+        }
+        1
+    }
+
+    /// Window list for a project window that is not currently foreground
+    /// (for example while Settings is open). Both Tauri windows can share the
+    /// same GUI thread, so GetGUIThreadInfo would return Settings' focused
+    /// child; locate the project window's own WebView child instead.
+    fn target_windows_background(fg: Hwnd) -> Vec<Hwnd> {
+        let mut search = WebviewChildSearch { list: Vec::new() };
+        unsafe {
+            enum_child_windows(
+                fg,
+                Some(find_webview_child),
+                &mut search as *mut WebviewChildSearch as isize,
+            );
+        }
+        let mut list = Vec::with_capacity(search.list.len() + 1);
+        for child in search.list {
+            add_unique(&mut list, child);
+        }
+        add_unique(&mut list, fg);
+        list
+    }
+
+    fn target_windows_for(fg: Hwnd, fg_thread: u32, foreground: Hwnd) -> Vec<Hwnd> {
+        if fg == foreground {
+            target_windows(fg, fg_thread)
+        } else {
+            target_windows_background(fg)
+        }
     }
 
     fn with_thread_attached<T>(hwnd: Hwnd, action: impl FnOnce() -> T) -> T {
@@ -617,35 +843,52 @@ mod app {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_set_chinese_mode(
         chinese: bool,
         switch_key: SwitchKey,
-        iflytek: bool,
+        active_ime: ActiveIme,
+        force_imm: bool,
         fg: Hwnd,
         fg_thread: u32,
         windows: &[Hwnd],
         detail: &mut String,
     ) -> bool {
         let desired = i32::from(chinese);
+        let iflytek = active_ime == ActiveIme::IFlytek;
         let (current, _) = read_ime_state(windows, iflytek);
         if current == desired {
             return true;
         }
 
+        // Microsoft Pinyin ignores synthetic Shift/Control key taps, but it
+        // honors IMM32 conversion state directly. Using IMM here makes every
+        // switching-method option work for it and avoids injecting a useless
+        // Shift that OpenIDEA could mistake for a double-Shift gesture.
+        if force_imm || active_ime == ActiveIme::MicrosoftPinyin {
+            for hwnd in windows {
+                apply_ime_state(*hwnd, chinese);
+            }
+            let (current, _) = wait_for_mode(windows, iflytek, desired, 300);
+            if current == desired {
+                return true;
+            }
+            *detail = format!("IME mode stayed {}", state_name(current));
+            return false;
+        }
+
         // Always try the configured Chinese/English shortcut first. This stays
         // on the Chinese keyboard layout and matches how IMEs (notably
-        // iFlytek) expect their input state to be toggled. Explicit choices use
-        // only that shortcut; the plugin default falls back to IMM control when
-        // an IME does not handle its Shift shortcut.
+        // iFlytek) expect their input state to be toggled.
         let key = switch_key.effective();
         if try_toggle_with_key(key, chinese, iflytek, fg, fg_thread, windows, detail) {
             return true;
         }
-        if switch_key != SwitchKey::Default || iflytek || !detail.starts_with("IME mode stayed") {
+        if iflytek || !detail.starts_with("IME mode stayed") {
             return false;
         }
 
-        // Plugin default fallback for IMEs that do not honor Shift.
+        // Fallback for other IMEs that do not honor the selected shortcut.
         for hwnd in windows {
             apply_ime_state(*hwnd, chinese);
         }
@@ -698,12 +941,9 @@ mod app {
             return false;
         }
         // Re-check the foreground window immediately before injecting input.
-        match ensure_host_foreground() {
-            Ok((fg2, _)) if fg2 == fg => {}
-            _ => {
-                *detail = "foreground changed".to_owned();
-                return false;
-            }
+        if !foreground_matches_target(fg) {
+            *detail = "foreground changed".to_owned();
+            return false;
         }
         match key {
             SwitchKey::Shift | SwitchKey::Default => {
@@ -784,9 +1024,8 @@ mod app {
             if physical_modifier_down() {
                 return false;
             }
-            match ensure_host_foreground() {
-                Ok((fg2, _)) if fg2 == fg => {}
-                _ => return false,
+            if !foreground_matches_target(fg) {
+                return false;
             }
             unsafe {
                 keybd_event(VK_LWIN as u8, 0x5B, KEYEVENTF_EXTENDEDKEY, 0);
@@ -808,8 +1047,9 @@ mod app {
     }
 
     fn current_mode_name(fg: Hwnd, fg_thread: u32) -> String {
-        let windows = target_windows(fg, fg_thread);
-        let iflytek = is_iflytek_active();
+        let foreground = unsafe { get_foreground_window() };
+        let windows = target_windows_for(fg, fg_thread, foreground);
+        let iflytek = active_ime() == ActiveIme::IFlytek;
         let (state, _) = read_ime_state(&windows, iflytek);
         if state >= 0 {
             return state_name(state).to_owned();
@@ -828,7 +1068,10 @@ mod app {
     fn query_status() -> String {
         match ensure_host_foreground() {
             Err(skip) => skip,
-            Ok((fg, fg_thread)) => format!("OK {}", current_mode_name(fg, fg_thread)),
+            Ok((fg, fg_thread)) => {
+                let (fg, fg_thread) = resolve_target_window(fg, fg_thread);
+                format!("OK {}", current_mode_name(fg, fg_thread))
+            }
         }
     }
 
@@ -888,6 +1131,24 @@ mod app {
         data2: 0x0c4c,
         data3: 0x4933,
         data4: [0xa7, 0xb9, 0xdf, 0x8c, 0x91, 0xf2, 0xc6, 0x43],
+    };
+    const CLSID_MICROSOFT_PINYIN: Guid = Guid {
+        data1: 0x81d4_e9c9,
+        data2: 0x1d3b,
+        data3: 0x41bc,
+        data4: [0x9e, 0x6c, 0x4b, 0x40, 0xbf, 0x79, 0xe3, 0x5e],
+    };
+    const CLSID_SOGOU: Guid = Guid {
+        data1: 0xe7ea_138e,
+        data2: 0x69f8,
+        data3: 0x11d7,
+        data4: [0xa6, 0xea, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x10],
+    };
+    const CLSID_WETYPE: Guid = Guid {
+        data1: 0x8659_8fb9,
+        data2: 0x66a2,
+        data3: 0x463e,
+        data4: [0xb9, 0xc2, 0xae, 0xb9, 0x06, 0xd4, 0x77, 0xad],
     };
 
     #[repr(C)]
@@ -963,16 +1224,16 @@ mod app {
         }
     }
 
-    fn is_iflytek_active() -> bool {
+    fn active_ime() -> ActiveIme {
         let Ok(ole) = ole32() else {
-            return false;
+            return ActiveIme::Other;
         };
         unsafe {
             let init = (ole.co_initialize_ex)(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
             // RPC_E_CHANGED_MODE means COM is already initialized for this
             // thread with a different apartment model; the call can still work.
             if init < 0 && init as u32 != 0x8001_0106 {
-                return false;
+                return ActiveIme::Other;
             }
             let mut manager: *mut c_void = std::ptr::null_mut();
             let created = (ole.co_create_instance)(
@@ -982,7 +1243,7 @@ mod app {
                 &IID_ITF_INPUT_PROCESSOR_PROFILE_MGR,
                 &mut manager,
             );
-            let mut iflytek = false;
+            let mut active = ActiveIme::Other;
             if created >= 0 && !manager.is_null() {
                 let get_active: unsafe extern "system" fn(
                     *mut c_void,
@@ -992,14 +1253,24 @@ mod app {
                 let mut profile: TfInputProcessorProfile = std::mem::zeroed();
                 let found = get_active(manager, &GUID_TFCAT_TIP_KEYBOARD, &mut profile);
                 if found >= 0 {
-                    iflytek = profile.clsid == CLSID_IFLYTEK;
+                    active = if profile.clsid == CLSID_IFLYTEK {
+                        ActiveIme::IFlytek
+                    } else if profile.clsid == CLSID_MICROSOFT_PINYIN {
+                        ActiveIme::MicrosoftPinyin
+                    } else if profile.clsid == CLSID_SOGOU {
+                        ActiveIme::Sogou
+                    } else if profile.clsid == CLSID_WETYPE {
+                        ActiveIme::WeType
+                    } else {
+                        ActiveIme::Other
+                    };
                 }
                 com_release(manager);
             }
             if init >= 0 {
                 (ole.co_uninitialize)();
             }
-            iflytek
+            active
         }
     }
 
@@ -1118,13 +1389,27 @@ mod app {
             _ => return format!("ERR UNKNOWN_TARGET {target}"),
         };
 
-        let (fg, fg_thread) = match ensure_host_foreground() {
+        let (foreground, foreground_thread) = match ensure_host_foreground() {
             Ok(value) => value,
             Err(skip) => return skip,
         };
-        let iflytek = is_iflytek_active();
-
-        let mut windows = target_windows(fg, fg_thread);
+        let (fg, fg_thread) = resolve_target_window(foreground, foreground_thread);
+        let active = active_ime();
+        let iflytek = active == ActiveIme::IFlytek;
+        // Settings is a separate Tauri window. Non-iFlytek IMEs use direct IMM
+        // control on the resolved project WebView, so the window layout never
+        // changes and Settings does not flash. iFlytek needs its shortcut;
+        // redirect keyboard focus to the project WebView inside the shared
+        // WebView2 thread instead of activating the main window.
+        let cross_window = fg != foreground;
+        let force_imm = cross_window && active != ActiveIme::IFlytek;
+        let mut windows = target_windows_for(fg, fg_thread, foreground);
+        let _restore_focus = if cross_window && active == ActiveIme::IFlytek {
+            let target_child = windows.first().copied().unwrap_or(fg);
+            focus_project_webview(target_child, foreground)
+        } else {
+            None
+        };
         if canonical == "TOGGLE" {
             let (current, _) = read_ime_state(&windows, iflytek);
             canonical = if current == 1 {
@@ -1147,9 +1432,9 @@ mod app {
                 if chinese_layout.is_null() {
                     return "ERR NO_CHINESE_LAYOUT".to_owned();
                 }
-                windows = target_windows(fg, fg_thread);
+                windows = target_windows_for(fg, fg_thread, foreground);
                 if !try_switch_layout(fg, fg_thread, &windows, chinese_layout, LANG_CHINESE) {
-                    windows = target_windows(fg, fg_thread);
+                    windows = target_windows_for(fg, fg_thread, foreground);
                     return format!(
                         "ERR LAYOUT_SWITCH_FAILED {}",
                         format_hkl(active_layout(fg, fg_thread, &windows).1)
@@ -1157,12 +1442,13 @@ mod app {
                 }
             }
             thread::sleep(Duration::from_millis(20));
-            windows = target_windows(fg, fg_thread);
+            windows = target_windows_for(fg, fg_thread, foreground);
             let mut detail = String::new();
             if try_set_chinese_mode(
                 true,
                 switch_key,
-                iflytek,
+                active,
+                force_imm,
                 fg,
                 fg_thread,
                 &windows,
@@ -1182,12 +1468,13 @@ mod app {
             return "OK EN".to_owned();
         }
         if before == LANG_CHINESE {
-            windows = target_windows(fg, fg_thread);
+            windows = target_windows_for(fg, fg_thread, foreground);
             let mut detail = String::new();
             if try_set_chinese_mode(
                 false,
                 switch_key,
-                iflytek,
+                active,
+                force_imm,
                 fg,
                 fg_thread,
                 &windows,
@@ -1202,14 +1489,15 @@ mod app {
         // and use its alphanumeric mode.
         let chinese_layout = find_layout(&layouts, LANG_CHINESE);
         if !chinese_layout.is_null() {
-            windows = target_windows(fg, fg_thread);
+            windows = target_windows_for(fg, fg_thread, foreground);
             if try_switch_layout(fg, fg_thread, &windows, chinese_layout, LANG_CHINESE) {
-                windows = target_windows(fg, fg_thread);
+                windows = target_windows_for(fg, fg_thread, foreground);
                 let mut detail = String::new();
                 if try_set_chinese_mode(
                     false,
                     switch_key,
-                    iflytek,
+                    active,
+                    force_imm,
                     fg,
                     fg_thread,
                     &windows,
@@ -1252,13 +1540,15 @@ mod app {
     }
 
     fn diagnostic() -> String {
-        let (fg, fg_thread) = match ensure_host_foreground() {
+        let (foreground, foreground_thread) = match ensure_host_foreground() {
             Ok(value) => value,
             Err(skip) => return skip,
         };
-        let windows = target_windows(fg, fg_thread);
+        let (fg, fg_thread) = resolve_target_window(foreground, foreground_thread);
+        let windows = target_windows_for(fg, fg_thread, foreground);
         let active_hkl = active_layout(fg, fg_thread, &windows).1;
-        let iflytek = is_iflytek_active();
+        let active = active_ime();
+        let iflytek = active == ActiveIme::IFlytek;
         let mut text = format!(
             "OK DIAG hkl={} top={} layouts=",
             format_hkl(active_hkl),
@@ -1269,6 +1559,13 @@ mod app {
                 text.push(',');
             }
             text.push_str(&format_hkl(*hkl));
+        }
+        text.push_str(&format!(" ime={}", active.name()));
+        if fg != foreground {
+            text.push_str(&format!(
+                " fg={} target={}",
+                foreground as usize, fg as usize
+            ));
         }
         for hwnd in windows {
             let mut pid = 0u32;
